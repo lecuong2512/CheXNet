@@ -178,6 +178,58 @@ class V3OptimizationsTests(unittest.TestCase):
         self.assertIn('git clone -b dev https://github.com/lecuong2512/CheXNet', joined)
         self.assertIn('--deploy-path', joined)
         self.assertIn('/content/drive/MyDrive/CheXNet/v3_retrain', joined)
+        self.assertIn('--nih-test-txt', joined)
+
+    def test_txt_dataset_loader_and_extended_metrics(self):
+        import importlib.util
+        import numpy as np
+        from PIL import Image
+        import torchvision.transforms as transforms
+
+        spec = importlib.util.spec_from_file_location('root_main_under_test', ROOT / 'main.py')
+        root_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(root_main)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_dir = Path(tmpdir)
+            for fname in ['nih_neg.png', 'nih_pos.png']:
+                Image.new('RGB', (64, 64), color=(110, 110, 110)).save(img_dir / fname)
+
+            # 14 disease columns (Atelectasis..Hernia); row 0 all zeros -> No Finding=1
+            row0 = 'nih_neg.png ' + ' '.join(['0'] * 14)
+            # Cardiomegaly (idx 1 of 14, idx 2 of 15) = 1 -> No Finding=0
+            d14 = ['0'] * 14
+            d14[1] = '1'
+            row1 = 'nih_pos.png ' + ' '.join(d14)
+            txt_path = img_dir / 'nih_mini.txt'
+            txt_path.write_text(row0 + '\n' + row1 + '\n', encoding='utf-8')
+
+            ds = DatasetGenerator(str(img_dir), str(txt_path), transform=transforms.Resize((384, 384), antialias=True))
+            self.assertEqual(len(ds), 2)
+            self.assertEqual(ds.sources, ['NIH', 'NIH'])
+            _, lbl0, m0, s0 = ds[0]
+            _, lbl1, m1, s1 = ds[1]
+            self.assertEqual(int(lbl0[0].item()), 1)
+            self.assertEqual(float(lbl0[1:].sum().item()), 0.0)
+            self.assertEqual(int(lbl1[0].item()), 0)
+            self.assertEqual(int(lbl1[2].item()), 1)
+            self.assertEqual(int(s0.item()), 0)
+            self.assertEqual(float(m0.sum().item()), 0.0)
+            self.assertEqual(float(m1.sum().item()), 0.0)
+
+        rng = np.random.RandomState(7)
+        y_syn = (rng.rand(40, 15) > 0.7).astype(np.float32)
+        p_syn = np.clip(y_syn * 0.65 + rng.rand(40, 15) * 0.35, 0.01, 0.99).astype(np.float32)
+        thrs = np.full(15, 0.5, dtype=np.float32)
+        pc_rows, overall, sum_rows = root_main.compute_extended_split_metrics(
+            y_syn, p_syn, thrs, DatasetGenerator.DISEASE_COLUMNS,
+            pt_hits=8, pt_tot=10, sdice_sum=4.2, sdice_cnt=10, n_bootstraps=30,
+        )
+        self.assertEqual(len(pc_rows), 15)
+        self.assertEqual(len(sum_rows), 4)
+        for key in ('Macro_AUROC_15', 'Macro_Sens_at_ValThr', 'Macro_Spec_at_ValThr', 'Macro_PPV_at_ValThr',
+                    'Macro_NPV_at_ValThr', 'Macro_MCC', 'Mean_ECE_10bin', 'Macro_Spec_at_Sens90', 'LRAP'):
+            self.assertTrue(np.isfinite(overall[key]), f"Non-finite metric {key}: {overall[key]}")
 
 
 if __name__ == '__main__':

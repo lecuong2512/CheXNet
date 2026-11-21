@@ -70,8 +70,52 @@ class DatasetGenerator(Dataset):
         file_ext = os.path.splitext(pathDatasetFile)[1].lower()
         if file_ext == '.csv':
             return self._load_csv_file(pathDatasetFile)
+        elif file_ext == '.txt':
+            return self._load_txt_file(pathDatasetFile)
         else:
-            raise ValueError("Chỉ hỗ trợ file CSV cho kiến trúc có Masking")
+            raise ValueError(f"Định dạng file nhãn không được hỗ trợ ({file_ext}); chỉ hỗ trợ .csv và .txt")
+
+    def _load_txt_file(self, pathDatasetFile: str):
+        """
+        Đọc file nhãn định dạng CheXNet .txt (`<img_name> d1 ... d14` hoặc 15 nhãn gồm No Finding).
+        Với chuẩn NIH 14 bệnh (`Atelectasis..Hernia`), tự suy ra kênh `No Finding` (=1 khi cả 14 bệnh đều 0).
+        """
+        print("Loading TXT format (NIH CheXNet style)...")
+        image_paths, image_labels, image_masks, sources = [], [], [], []
+        seen_idx = {}
+
+        with open(pathDatasetFile, 'r', encoding='utf-8', errors='replace') as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 15:
+                    continue
+                image_path = parts[0].strip()
+                vals = [int(float(x) > 0) for x in parts[1:]]
+                if len(vals) == len(self.DISEASE_COLUMNS) - 1:
+                    no_finding = 1 if sum(vals) == 0 else 0
+                    labels = [no_finding] + vals
+                elif len(vals) >= len(self.DISEASE_COLUMNS):
+                    labels = vals[:len(self.DISEASE_COLUMNS)]
+                else:
+                    continue
+
+                if image_path in seen_idx:
+                    idx = seen_idx[image_path]
+                    merged = [int(a or b) for a, b in zip(image_labels[idx].tolist(), labels)]
+                    if len(vals) == len(self.DISEASE_COLUMNS) - 1:
+                        merged[0] = 1 if sum(merged[1:]) == 0 else 0
+                    image_labels[idx] = torch.tensor(merged, dtype=torch.float32)
+                else:
+                    seen_idx[image_path] = len(image_paths)
+                    image_paths.append(image_path)
+                    image_labels.append(torch.tensor(labels, dtype=torch.float32))
+                    image_masks.append({})
+                    sources.append('NIH')
+
+        return image_paths, image_labels, image_masks, sources
     
     def _load_csv_file(self, pathDatasetFile: str):
         """

@@ -629,7 +629,8 @@ def benchmark_hardware_and_architecture(
         p1.set_yticks(y_idx)
         p1.set_yticklabels(DISEASE_CLASSES, fontsize=10, fontweight='bold')
         p1.invert_yaxis()
-        p1.set_xlim(0.65, 1.0)
+        min_d_auc = float(np.nanmin(diag_df['Test_AUROC'])) if len(diag_df) > 0 else 0.65
+        p1.set_xlim(min(0.65, max(0.0, min_d_auc - 0.05)), 1.02)
         p1.set_xlabel('Test AUROC Score', fontsize=11, fontweight='bold')
         p1.set_title(f'Panel A: Per-Class Test AUROC (Large Model, Epoch {ckpt_epoch_label})', fontsize=12, fontweight='bold', pad=12)
         p1.grid(axis='x', linestyle='--', alpha=0.5)
@@ -670,7 +671,7 @@ def benchmark_hardware_and_architecture(
 def _run_test_inference(ckpt_path: str, data_dir: str, test_csv: str, img_size: int,
                         batch_size: int, tta_views: int, num_workers: int = 8):
     """Chạy inference trên toàn bộ test set với Multi-Resolution TTA.
-    Trả về (probs [N, 15], labels [N, 15], model_size)."""
+    Trả về `(probs [N, 15], labels [N, 15], model_size, image_paths)`."""
     import torch.nn.functional as F
     import torchvision.transforms as transforms
     from tqdm import tqdm
@@ -721,31 +722,143 @@ def _run_test_inference(ckpt_path: str, data_dir: str, test_csv: str, img_size: 
     del model
     if device.type == 'cuda':
         torch.cuda.empty_cache()
-    return torch.cat(all_p).numpy(), torch.cat(all_y).numpy(), model_size
+    return torch.cat(all_p).numpy(), torch.cat(all_y).numpy(), model_size, list(ds.listImagePaths)
 
 
-def _per_class_auroc(y, p):
-    out = []
-    for c in range(y.shape[1]):
-        if len(np.unique(y[:, c])) < 2:
-            out.append(np.nan)
-        else:
-            out.append(roc_auc_score(y[:, c], p[:, c]))
-    return np.array(out)
+def _import_root_main():
+    import importlib.util
+    main_path = os.path.join(CURRENT_DIR, 'main.py')
+    spec = importlib.util.spec_from_file_location('chexnet_root_main', main_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-def _fast_auroc_matrix(y, p):
-    """AUROC cho tất cả các lớp cùng lúc bằng công thức Mann-Whitney U (ties dùng
-    average rank) — trùng khớp sklearn.roc_auc_score nhưng nhanh hơn ~50-100 lần.
-    Lớp chỉ có 1 giá trị nhãn trả về NaN."""
-    from scipy.stats import rankdata
-    ranks = rankdata(p, axis=0)
-    n_pos = y.sum(axis=0)
-    n_neg = y.shape[0] - n_pos
-    sum_pos_ranks = (ranks * y).sum(axis=0)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        auc_c = (sum_pos_ranks - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
-    auc_c[(n_pos == 0) | (n_neg == 0)] = np.nan
-    return auc_c
+
+def _compute_system_comparison_tables(
+    preds: Dict[str, np.ndarray],
+    labels: np.ndarray,
+    names: List[str],
+    save_dir: str,
+    tta_views: int = 4,
+    n_bootstraps: int = 1000,
+    cohort_label: str = 'TEST SET',
+    summary_filename: str = 'test_summary_all_systems.csv',
+    auroc_filename: str = 'test_per_class_auroc_all_systems.csv',
+    prauc_filename: str = 'test_per_class_prauc_all_systems.csv',
+    plot_filename: Optional[str] = 'head_to_head_auroc_comparison.png',
+):
+    """Tính toàn bộ bảng so sánh N hệ thống (+ Ensemble), CI bootstrap và vẽ biểu đồ."""
+    from itertools import combinations
+    root_main = _import_root_main()
+    compute_extended_split_metrics = root_main.compute_extended_split_metrics
+    fast_auroc_matrix = root_main.fast_auroc_matrix
+
+    os.makedirs(save_dir, exist_ok=True)
+    systems = dict(preds)
+    for k in range(2, len(names) + 1):
+        for combo in combinations(names, k):
+            systems['ENS[' + '+'.join(combo) + ']'] = np.mean([preds[n] for n in combo], axis=0)
+
+    n, C = labels.shape
+    rows, per_class_auc, per_class_pr = [], {}, {}
+    fixed_thrs = np.full(C, 0.5, dtype=np.float32)
+
+    for sname, p in systems.items():
+        pc_rows, ov, _ = compute_extended_split_metrics(
+            labels, p, fixed_thrs, DISEASE_CLASSES, n_bootstraps=0
+        )
+        per_class_auc[sname] = np.array([r['AUROC'] for r in pc_rows], dtype=np.float64)
+        per_class_pr[sname] = np.array([r['PR_AUC'] for r in pc_rows], dtype=np.float64)
+        rows.append({
+            'System': sname,
+            'Mean_AUROC_15': ov['Macro_AUROC_15'],
+            'Mean_AUROC_14_diseases': ov['Macro_AUROC_14'],
+            'Weighted_AUROC_15': ov['Weighted_AUROC_15'],
+            'Mean_PRAUC_15': ov['Macro_PRAUC_15'],
+            'Mean_PRAUC_14_diseases': ov['Macro_PRAUC_14'],
+            'Macro_F1_at_0.5': ov['Macro_F1_at_ValThr'],
+            'Macro_Sens_at_0.5': ov['Macro_Sens_at_ValThr'],
+            'Macro_Spec_at_0.5': ov['Macro_Spec_at_ValThr'],
+            'Macro_MCC_at_0.5': ov['Macro_MCC'],
+            'Mean_Brier': ov['Mean_Brier_Score'],
+            'LRAP': ov['LRAP'],
+        })
+
+    best_single = max(names, key=lambda s: float(np.nanmean(per_class_auc[s])))
+    print(f"\n⏳ Bootstrap {n_bootstraps} lần (paired, {cohort_label}, N={n:,}) cho {len(systems)} hệ thống... (model đơn tốt nhất: {best_single})")
+    from tqdm import tqdm
+    rng = np.random.RandomState(42)
+    boot = {s: [] for s in systems}
+    for _ in tqdm(range(n_bootstraps), desc=f'Bootstrap ({cohort_label})', ncols=100):
+        idx = rng.randint(0, n, n)
+        yb = labels[idx]
+        for s, p in systems.items():
+            boot[s].append(float(np.nanmean(fast_auroc_matrix(yb, p[idx]))))
+    ref = np.array(boot[best_single])
+    for r in rows:
+        b = np.array(boot[r['System']])
+        r['CI95_low'], r['CI95_high'] = [float(x) for x in np.percentile(b, [2.5, 97.5])]
+        diff = b - ref
+        r['Delta_vs_best_single'] = float(r['Mean_AUROC_15']) - float(np.nanmean(per_class_auc[best_single]))
+        r['P_value_vs_best_single'] = np.nan if r['System'] == best_single else float(np.mean(diff <= 0))
+
+    summary = pd.DataFrame(rows).sort_values('Mean_AUROC_15', ascending=False)
+    summary_csv = os.path.join(save_dir, summary_filename)
+    summary.round(5).to_csv(summary_csv, index=False)
+
+    pc_auc_df = pd.DataFrame(per_class_auc, index=DISEASE_CLASSES).T.round(5)
+    pc_auc_csv = os.path.join(save_dir, auroc_filename)
+    pc_auc_df.to_csv(pc_auc_csv)
+
+    pc_pr_df = pd.DataFrame(per_class_pr, index=DISEASE_CLASSES).T.round(5)
+    pc_pr_csv = os.path.join(save_dir, prauc_filename)
+    pc_pr_df.to_csv(pc_pr_csv)
+
+    print("\n" + "=" * 116)
+    print(f"📊 TỔNG HỢP {cohort_label} ({n:,} ảnh, {tta_views}-view TTA) — sắp xếp theo Mean AUROC")
+    print("=" * 116)
+    print(f"  {'Hệ thống':<28} {'AUC15':>7} {'AUC14':>7} {'wAUC':>7} {'PR15':>7} {'F1@.5':>6} {'MCC@.5':>7} {'Brier':>6} {'LRAP':>6} {'95% CI':>15} {'Δ':>8} {'p':>6}")
+    for _, r in summary.iterrows():
+        pv = '' if np.isnan(r['P_value_vs_best_single']) else f"{r['P_value_vs_best_single']:.3f}"
+        print(
+            f"  {r['System']:<28} {r['Mean_AUROC_15']:>7.4f} {r['Mean_AUROC_14_diseases']:>7.4f} "
+            f"{r['Weighted_AUROC_15']:>7.4f} {r['Mean_PRAUC_15']:>7.4f} {r['Macro_F1_at_0.5']:>6.3f} "
+            f"{r['Macro_MCC_at_0.5']:>7.4f} {r['Mean_Brier']:>6.4f} {r['LRAP']:>6.4f} "
+            f"[{r['CI95_low']:.4f},{r['CI95_high']:.4f}] {r['Delta_vs_best_single']:>+8.4f} {pv:>6}"
+        )
+    print("  (Δ và p so với model đơn tốt nhất; p = tỷ lệ bootstrap mà hệ thống KHÔNG tốt hơn)")
+
+    print(f"\n📋 Per-class AUROC ({cohort_label}):")
+    print(pc_auc_df.T.round(4).to_string())
+    print(f"\n✅ Saved: {summary_csv}\n✅ Saved: {pc_auc_csv}\n✅ Saved: {pc_pr_csv}")
+
+    if plot_filename:
+        best_ens = summary[summary['System'].str.startswith('ENS')]['System'].head(1).tolist()
+        show = names + best_ens
+        fig, ax = plt.subplots(figsize=(14, 9))
+        y_idx = np.arange(C)
+        h = 0.8 / max(1, len(show))
+        all_vals = []
+        for i, s in enumerate(show):
+            all_vals.extend(per_class_auc[s].tolist())
+            ax.barh(y_idx + (i - (len(show) - 1) / 2) * h, per_class_auc[s], height=h,
+                    label=f"{s} ({np.nanmean(per_class_auc[s]):.4f})")
+        ax.set_yticks(y_idx)
+        ax.set_yticklabels(DISEASE_CLASSES, fontsize=10, fontweight='bold')
+        ax.invert_yaxis()
+        valid_vals = [v for v in all_vals if not np.isnan(v)]
+        xmin = min(0.65, max(0.0, float(np.min(valid_vals)) - 0.05)) if valid_vals else 0.0
+        ax.set_xlim(xmin, 1.02)
+        ax.set_xlabel('Test AUROC', fontsize=11, fontweight='bold')
+        ax.set_title(f'Per-class {cohort_label} AUROC ({tta_views}-view TTA)', fontsize=13, fontweight='bold')
+        ax.legend(loc='lower left', frameon=True, fontsize=9)
+        ax.grid(axis='x', linestyle='--', alpha=0.5)
+        plot_file = os.path.join(save_dir, plot_filename)
+        plt.savefig(plot_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✅ Generated head-to-head comparison plot: {plot_file}")
+
+    return summary, pc_auc_df
 
 
 def run_head_to_head_evaluation(
@@ -758,125 +871,106 @@ def run_head_to_head_evaluation(
     tta_views: int = 4,
     n_bootstraps: int = 1000,
     num_workers: int = 8,
+    cohort_label: str = 'TEST SET',
 ):
     """
     Đánh giá N checkpoint + các tổ hợp Ensemble (trung bình xác suất đồng trọng số)
     trên toàn bộ Test Set: per-class AUROC / PR-AUC, Mean AUROC (15 lớp & 14 bệnh),
     Bootstrap 95% CI và paired bootstrap p-value so với model đơn tốt nhất.
     """
-    from itertools import combinations
-    from sklearn.metrics import average_precision_score
-
+    os.makedirs(save_dir, exist_ok=True)
     print("\n" + "=" * 80)
-    print("🏆 PART 3: FULL TEST SET HEAD-TO-HEAD EVALUATION")
+    print(f"🏆 PART 3: FULL HEAD-TO-HEAD EVALUATION ({cohort_label})")
     print("=" * 80)
 
-    # ---- 1. Inference (cache .npy theo tên model để không phải chạy lại) ----
-    preds, labels = {}, None
+    preds, labels, image_paths = {}, None, None
     for name, path in models.items():
         cache = os.path.join(save_dir, f'preds_{name}_tta{tta_views}.npy')
         labels_cache = os.path.join(save_dir, 'labels_test.npy')
+        paths_cache = os.path.join(save_dir, 'image_names_test.txt')
         if os.path.exists(cache) and os.path.exists(labels_cache):
             print(f"   • {name}: dùng predictions đã cache ({cache})")
             preds[name] = np.load(cache)
             labels = np.load(labels_cache)
+            if os.path.exists(paths_cache) and image_paths is None:
+                with open(paths_cache, 'r', encoding='utf-8') as f:
+                    image_paths = [ln.strip() for ln in f if ln.strip()]
             continue
         if not os.path.exists(path):
             print(f"   ⚠️  Bỏ qua {name}: không tìm thấy checkpoint {path}")
             continue
-        p, y, _ = _run_test_inference(path, data_dir, test_csv, img_size, batch_size, tta_views, num_workers)
+        p, y, _, im_paths = _run_test_inference(path, data_dir, test_csv, img_size, batch_size, tta_views, num_workers)
         np.save(cache, p)
         np.save(labels_cache, y)
+        if im_paths:
+            with open(paths_cache, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(im_paths))
+            image_paths = im_paths
         preds[name], labels = p, y
 
     if labels is None or len(preds) == 0:
         print("⚠️  Không có model nào để đánh giá (thiếu checkpoint hoặc ảnh test).")
         return None
 
-    # ---- 2. Tạo các tổ hợp ensemble (trung bình đồng trọng số) ----
     names = list(preds.keys())
-    systems = dict(preds)
-    for k in range(2, len(names) + 1):
-        for combo in combinations(names, k):
-            systems['ENS[' + '+'.join(combo) + ']'] = np.mean([preds[n] for n in combo], axis=0)
+    summary, _ = _compute_system_comparison_tables(
+        preds=preds, labels=labels, names=names, save_dir=save_dir,
+        tta_views=tta_views, n_bootstraps=n_bootstraps, cohort_label=cohort_label,
+    )
+    return summary, preds, labels, names, image_paths
 
-    # ---- 3. Point estimates ----
-    n, C = labels.shape
-    rows, per_class = [], {}
-    for sname, p in systems.items():
-        auc_c = _per_class_auroc(labels, p)
-        per_class[sname] = auc_c
-        ap_c = np.array([average_precision_score(labels[:, c], p[:, c]) if labels[:, c].sum() > 0 else np.nan
-                         for c in range(C)])
-        rows.append({'System': sname,
-                     'Mean_AUROC_15': np.nanmean(auc_c),
-                     'Mean_AUROC_14_diseases': np.nanmean(auc_c[1:]),
-                     'Mean_PRAUC_15': np.nanmean(ap_c)})
 
-    # ---- 4. Paired bootstrap (cùng chỉ số mẫu cho mọi hệ thống) ----
-    best_single = max(names, key=lambda s: np.nanmean(per_class[s]))
-    print(f"\n⏳ Bootstrap {n_bootstraps} lần (paired) cho {len(systems)} hệ thống... (model đơn tốt nhất: {best_single})")
-    from tqdm import tqdm
-    rng = np.random.RandomState(42)
-    boot = {s: [] for s in systems}
-    for _ in tqdm(range(n_bootstraps), desc='Bootstrap', ncols=100):
-        idx = rng.randint(0, n, n)
-        yb = labels[idx]
-        for s, p in systems.items():
-            boot[s].append(np.nanmean(_fast_auroc_matrix(yb, p[idx])))
-    ref = np.array(boot[best_single])
-    for r in rows:
-        b = np.array(boot[r['System']])
-        r['CI95_low'], r['CI95_high'] = np.percentile(b, [2.5, 97.5])
-        diff = b - ref
-        r['Delta_vs_best_single'] = r['Mean_AUROC_15'] - np.nanmean(per_class[best_single])
-        r['P_value_vs_best_single'] = np.nan if r['System'] == best_single else float(np.mean(diff <= 0))
+def _save_master_cross_dataset_comparison(cohort_tables: List[Tuple[str, pd.DataFrame, int]], save_dir: str):
+    """Tổng hợp so sánh Base vs Large vs Ensemble xuyên suốt nhiều tập test."""
+    if not cohort_tables:
+        return
+    master_rows = []
+    for cohort_name, df_sum, n_imgs in cohort_tables:
+        for _, r in df_sum.iterrows():
+            row_dict = {'Cohort': cohort_name, 'Num_Images': int(n_imgs)}
+            row_dict.update(r.to_dict())
+            master_rows.append(row_dict)
+    master_df = pd.DataFrame(master_rows)
+    master_csv = os.path.join(save_dir, 'master_cross_dataset_comparison.csv')
+    master_df.round(5).to_csv(master_csv, index=False)
 
-    summary = pd.DataFrame(rows).sort_values('Mean_AUROC_15', ascending=False)
-    summary_csv = os.path.join(save_dir, 'test_summary_all_systems.csv')
-    summary.round(4).to_csv(summary_csv, index=False)
+    print("\n" + "=" * 116)
+    print("🌐 MASTER CROSS-DATASET COMPARISON (BASE vs LARGE vs ENSEMBLE)")
+    print("=" * 116)
+    cols = ['Cohort', 'Num_Images', 'System', 'Mean_AUROC_15', 'Mean_AUROC_14_diseases', 'Mean_PRAUC_15', 'LRAP', 'Mean_Brier', 'CI95_low', 'CI95_high']
+    print(master_df[[c for c in cols if c in master_df.columns]].to_string(index=False))
+    print(f"\n✅ Saved master comparison CSV: {master_csv}")
 
-    pc_df = pd.DataFrame(per_class, index=DISEASE_CLASSES).T.round(4)
-    pc_csv = os.path.join(save_dir, 'test_per_class_auroc_all_systems.csv')
-    pc_df.to_csv(pc_csv)
-
-    # ---- 5. In kết quả ----
-    print("\n" + "=" * 80)
-    print(f"📊 TỔNG HỢP TEST SET ({n:,} ảnh, {tta_views}-view TTA) — sắp xếp theo Mean AUROC")
-    print("=" * 80)
-    print(f"  {'Hệ thống':<34} {'AUROC15':>8} {'AUROC14':>8} {'95% CI':>17} {'Δ':>8} {'p':>6}")
-    for _, r in summary.iterrows():
-        pv = '' if np.isnan(r['P_value_vs_best_single']) else f"{r['P_value_vs_best_single']:.3f}"
-        print(f"  {r['System']:<34} {r['Mean_AUROC_15']:>8.4f} {r['Mean_AUROC_14_diseases']:>8.4f} "
-              f"[{r['CI95_low']:.4f},{r['CI95_high']:.4f}] {r['Delta_vs_best_single']:>+8.4f} {pv:>6}")
-    print("  (Δ và p so với model đơn tốt nhất; p = tỷ lệ bootstrap mà hệ thống KHÔNG tốt hơn)")
-
-    print("\n📋 Per-class AUROC:")
-    print(pc_df.T.to_string())
-    print(f"\n✅ Saved: {summary_csv}\n✅ Saved: {pc_csv}")
-
-    # ---- 6. Biểu đồ: các model đơn + ensemble tốt nhất ----
-    best_ens = summary[summary['System'].str.startswith('ENS')]['System'].head(1).tolist()
-    show = names + best_ens
-    fig, ax = plt.subplots(figsize=(14, 9))
-    y_idx = np.arange(C)
-    h = 0.8 / len(show)
-    for i, s in enumerate(show):
-        ax.barh(y_idx + (i - (len(show) - 1) / 2) * h, per_class[s], height=h,
-                label=f"{s} ({np.nanmean(per_class[s]):.4f})")
-    ax.set_yticks(y_idx)
-    ax.set_yticklabels(DISEASE_CLASSES, fontsize=10, fontweight='bold')
-    ax.invert_yaxis()
-    ax.set_xlim(0.65, 1.0)
-    ax.set_xlabel('Test AUROC', fontsize=11, fontweight='bold')
-    ax.set_title(f'Per-class Test AUROC ({tta_views}-view TTA)', fontsize=13, fontweight='bold')
-    ax.legend(loc='lower left', frameon=True, fontsize=9)
-    ax.grid(axis='x', linestyle='--', alpha=0.5)
-    plot_file = os.path.join(save_dir, 'head_to_head_auroc_comparison.png')
-    plt.savefig(plot_file, dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f"✅ Generated head-to-head comparison plot: {plot_file}")
-    return summary
+    cohorts = [c for c, _, _ in cohort_tables]
+    systems = ['base', 'large', 'ENS[base+large]']
+    present_systems = [s for s in systems if s in set(master_df['System'])]
+    if cohorts and present_systems:
+        x = np.arange(len(cohorts))
+        w = 0.25
+        fig, ax = plt.subplots(figsize=(11, 6))
+        colors = ['#4fa8d1', '#2b5c8f', '#16a085']
+        for i, sys_name in enumerate(present_systems):
+            vals = []
+            for cname in cohorts:
+                sub = master_df[(master_df['Cohort'] == cname) & (master_df['System'] == sys_name)]
+                vals.append(float(sub['Mean_AUROC_15'].iloc[0]) if len(sub) > 0 else 0.0)
+            bars = ax.bar(x + (i - (len(present_systems) - 1) / 2.0) * w, vals, width=w, label=sys_name, color=colors[i % len(colors)], edgecolor='#2c3e50')
+            for bar, v in zip(bars, vals):
+                ax.text(bar.get_x() + bar.get_width() / 2.0, v + 0.002, f"{v:.4f}", ha='center', va='bottom', fontsize=8.5, fontweight='bold')
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{c}\n(N={n:,})" for c, _, n in cohort_tables], fontsize=10, fontweight='bold')
+        all_v = master_df['Mean_AUROC_15'].dropna().tolist()
+        ymin = max(0.0, float(min(all_v)) - 0.05) if all_v else 0.5
+        ax.set_ylim(ymin, 1.0)
+        ax.set_ylabel('Mean AUROC (15 Classes)', fontweight='bold')
+        ax.set_title('Master Cross-Dataset Comparison: Hybrid Test vs NIH Official Test', fontweight='bold')
+        ax.legend(loc='lower right', frameon=True)
+        ax.grid(axis='y', linestyle='--', alpha=0.4)
+        plt.tight_layout()
+        png_p = os.path.join(save_dir, 'master_cross_dataset_comparison.png')
+        plt.savefig(png_p, dpi=220, bbox_inches='tight')
+        plt.close()
+        print(f"✅ Saved master cross-dataset comparison plot: {png_p}")
 
 
 # ==============================================================================
@@ -899,6 +993,8 @@ def main():
                         help='Path to val_list.csv')
     parser.add_argument('--test-csv', type=str, default='Dataset/test_list.csv',
                         help='Path to test_list.csv')
+    parser.add_argument('--nih-test-txt', type=str, default=None,
+                        help='Optional path to NIH test_list.txt for dual-dataset comparison')
     parser.add_argument('--save-dir', type=str, default='Results/Comparison',
                         help='Directory to save analytical tables and charts')
     parser.add_argument('--img-size', type=int, default=384,
@@ -919,7 +1015,6 @@ def main():
 
     args = parser.parse_args()
 
-    # Create destination output directory
     os.makedirs(args.save_dir, exist_ok=True)
     if args.log_file:
         os.makedirs(os.path.dirname(os.path.abspath(args.log_file)), exist_ok=True)
@@ -933,7 +1028,6 @@ def main():
     print(f"   Mode           : {'HARDWARE & DATASET AUDIT ONLY' if args.hardware_only else 'FULL BENCHMARK & EVALUATION'}")
     print("=" * 80)
 
-    # 1. Run Part 1: Dataset & Class Balance Audit
     dataset_summary = audit_dataset_splits(
         train_csv=args.train_csv,
         val_csv=args.val_csv,
@@ -941,9 +1035,10 @@ def main():
         save_dir=args.save_dir
     )
 
-    # 2. Run Part 3 first (if full mode) so Part 2 uses real Test AUROCs
     actual_large_aurocs = None
     if not args.hardware_only:
+        load_seen_image_names = _import_root_main().load_seen_image_names
+
         models = {'base': args.base_ckpt, 'large': args.large_ckpt}
         if args.large_v1_ckpt:
             models['large_v1'] = args.large_v1_ckpt
@@ -951,7 +1046,9 @@ def main():
             if '=' in item:
                 k, v = item.split('=', 1)
                 models[k.strip()] = v.strip()
-        run_head_to_head_evaluation(
+
+        cohort_tables = []
+        res_hyb = run_head_to_head_evaluation(
             models=models,
             data_dir=args.data_dir,
             test_csv=args.test_csv,
@@ -961,14 +1058,60 @@ def main():
             tta_views=args.tta_views,
             n_bootstraps=args.n_bootstraps,
             num_workers=args.num_workers,
+            cohort_label='Hybrid_Test',
         )
+        if res_hyb is not None:
+            sum_hyb, _, lbl_hyb, _, _ = res_hyb
+            cohort_tables.append(('Hybrid_Test', sum_hyb, int(lbl_hyb.shape[0])))
+
         pc_csv = os.path.join(args.save_dir, 'test_per_class_auroc_all_systems.csv')
         if os.path.exists(pc_csv):
             pc_df = pd.read_csv(pc_csv, index_col=0)
             if 'large' in pc_df.index:
                 actual_large_aurocs = {d: float(pc_df.loc['large', d]) for d in DISEASE_CLASSES if d in pc_df.columns}
 
-    # 3. Run Part 2: Hardware & Architecture Benchmark
+        # Đánh giá đối chiếu thêm trên NIH Official Test List (.txt) nếu có
+        if args.nih_test_txt and os.path.isfile(args.nih_test_txt):
+            nih_save_dir = os.path.join(args.save_dir, 'NIH_Official_Test')
+            res_nih = run_head_to_head_evaluation(
+                models=models,
+                data_dir=args.data_dir,
+                test_csv=args.nih_test_txt,
+                save_dir=nih_save_dir,
+                img_size=args.img_size,
+                batch_size=args.batch_size,
+                tta_views=args.tta_views,
+                n_bootstraps=args.n_bootstraps,
+                num_workers=args.num_workers,
+                cohort_label='NIH_Official_All',
+            )
+            if res_nih is not None:
+                sum_nih, preds_nih, lbl_nih, names_nih, img_paths_nih = res_nih
+                cohort_tables.append(('NIH_Official_All', sum_nih, int(lbl_nih.shape[0])))
+
+                seen_imgs = load_seen_image_names([args.train_csv, args.val_csv])
+                if img_paths_nih and seen_imgs:
+                    unseen_mask = np.array([os.path.basename(p) not in seen_imgs for p in img_paths_nih], dtype=bool)
+                    if unseen_mask.any():
+                        unseen_preds = {k: v[unseen_mask] for k, v in preds_nih.items()}
+                        sum_unseen, _ = _compute_system_comparison_tables(
+                            preds=unseen_preds,
+                            labels=lbl_nih[unseen_mask],
+                            names=names_nih,
+                            save_dir=nih_save_dir,
+                            tta_views=args.tta_views,
+                            n_bootstraps=args.n_bootstraps,
+                            cohort_label='NIH_Official_Strictly_Unseen',
+                            summary_filename='test_summary_strictly_unseen.csv',
+                            auroc_filename='test_per_class_auroc_strictly_unseen.csv',
+                            prauc_filename='test_per_class_prauc_strictly_unseen.csv',
+                            plot_filename='head_to_head_auroc_strictly_unseen.png',
+                        )
+                        cohort_tables.append(('NIH_Official_Strictly_Unseen', sum_unseen, int(unseen_mask.sum())))
+
+        if len(cohort_tables) >= 2:
+            _save_master_cross_dataset_comparison(cohort_tables, args.save_dir)
+
     hw_df, diag_df = benchmark_hardware_and_architecture(
         img_size=args.img_size,
         large_ckpt_path=args.large_ckpt,
