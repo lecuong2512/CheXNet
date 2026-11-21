@@ -49,6 +49,29 @@ if MODELS_DIR not in sys.path:
 
 from Models.Model import HybridCNNViTModel
 
+
+class TeeLogger:
+    """Ghi đồng thời stdout/stderr ra console và file log."""
+
+    def __init__(self, stream, log_file):
+        self._stream = stream
+        self._log_file = log_file
+
+    def write(self, data):
+        self._stream.write(data)
+        self._log_file.write(data)
+        self._log_file.flush()
+
+    def flush(self):
+        self._stream.flush()
+        self._log_file.flush()
+
+    def isatty(self):
+        return getattr(self._stream, 'isatty', lambda: False)()
+
+    def __getattr__(self, attr):
+        return getattr(self._stream, attr)
+
 # 15 Standard Disease Classes
 DISEASE_CLASSES = [
     'No Finding', 'Atelectasis', 'Cardiomegaly', 'Effusion', 'Infiltration',
@@ -262,7 +285,8 @@ def benchmark_hardware_and_architecture(
     img_size: int = 384,
     large_ckpt_path: str = 'Trainedmodel/hybrid_model.pth',
     save_dir: str = 'Results/Comparison',
-    dataset_summary: Optional[pd.DataFrame] = None
+    dataset_summary: Optional[pd.DataFrame] = None,
+    actual_large_aurocs: Optional[Dict[str, float]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Profile Base vs Large models:
@@ -439,16 +463,33 @@ def benchmark_hardware_and_architecture(
 
     # Inspect Checkpoint & Diagnostics
     diag_df = None
+    auroc_lookup = dict(actual_large_aurocs) if actual_large_aurocs else None
+    auroc_csv_fallback = os.path.join(save_dir, 'test_per_class_auroc_all_systems.csv')
+    if auroc_lookup is None and os.path.exists(auroc_csv_fallback):
+        try:
+            pc_saved = pd.read_csv(auroc_csv_fallback, index_col=0)
+            if 'large' in pc_saved.index:
+                auroc_lookup = {d: float(pc_saved.loc['large', d]) for d in DISEASE_CLASSES if d in pc_saved.columns}
+        except Exception:
+            auroc_lookup = None
+    if auroc_lookup is None:
+        auroc_lookup = KNOWN_TEST_AUROCS
+
+    gpu_label = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
+    vram_limit_mb = (torch.cuda.get_device_properties(0).total_memory / (1024 * 1024)) if torch.cuda.is_available() else 4096.0
+
+    ckpt_epoch_label = 13
     if os.path.exists(large_ckpt_path):
         print(f"\nInspecting Large Checkpoint: {large_ckpt_path} ...")
-        ckpt = torch.load(large_ckpt_path, map_location='cpu', weights_only=False)
-        sd = ckpt.get('state_dict', {})
+        from Models.checkpoint_utils import load_checkpoint_safe, extract_state_dict
+        ckpt = load_checkpoint_safe(large_ckpt_path, device=torch.device('cpu'))
+        sd = extract_state_dict(ckpt)
         best_auroc = ckpt.get('best_auroc', 0.86565)
-        epoch = ckpt.get('epoch', 13)
+        ckpt_epoch_label = ckpt.get('epoch', 13)
 
         gate_raw = sd.get('gate_alpha_raw', torch.tensor([-0.5])).item()
         gate_alpha = (1.0 / (1.0 + math.exp(-gate_raw))) * 0.8
-        print(f"  • Best AUROC: {best_auroc:.4f} | Epoch: {epoch}")
+        print(f"  • Best Val AUROC: {best_auroc:.4f} | Epoch: {ckpt_epoch_label}")
         print(f"  • Learned gate_alpha_raw: {gate_raw:.4f} -> gate_alpha: {gate_alpha:.4f} (~{gate_alpha*100:.1f}%)")
 
         cls_weight = sd.get('classifier.1.weight', None)
@@ -456,12 +497,11 @@ def benchmark_hardware_and_architecture(
 
         diag_rows = []
         for i, d in enumerate(DISEASE_CLASSES):
-            test_auc = KNOWN_TEST_AUROCS.get(d, 0.85)
+            test_auc = float(auroc_lookup.get(d, 0.85))
             w_norm = torch.norm(cls_weight[i].float(), p=2).item() if cls_weight is not None else 0.0
             b_val = cls_bias[i].float().item() if cls_bias is not None else 0.0
             c_norm = math.sqrt(w_norm**2 + b_val**2)
 
-            # Get positive prevalence and bbox count from dataset audit if available
             tr_rate = 0.0
             bb_cnt = 0
             if dataset_summary is not None:
@@ -472,7 +512,7 @@ def benchmark_hardware_and_architecture(
 
             diag_rows.append({
                 'Disease': d,
-                'Test_AUROC': test_auc,
+                'Test_AUROC': round(test_auc, 5),
                 'Weight_L2_Norm': round(w_norm, 6),
                 'Bias_Val': round(b_val, 6),
                 'Combined_L2_Norm': round(c_norm, 6),
@@ -537,7 +577,7 @@ def benchmark_hardware_and_architecture(
     ax2.set_ylabel('Inference Latency (ms / image)', fontsize=11, fontweight='bold', color='#1b4f72')
     ax2.set_xticks(x_bs)
     ax2.set_xticklabels(['Batch Size = 1', 'Batch Size = 4'], fontsize=10, fontweight='bold')
-    ax2.set_title('Panel B: GPU Latency & Throughput (RTX 3050)', fontsize=12, fontweight='bold', pad=12)
+    ax2.set_title(f'Panel B: GPU Latency & Throughput ({gpu_label})', fontsize=12, fontweight='bold', pad=12)
     ax2.grid(axis='y', linestyle='--', alpha=0.5)
 
     # Secondary axis for throughput
@@ -559,11 +599,11 @@ def benchmark_hardware_and_architecture(
 
     ax3.bar(x_bs - width/2, vram_base, width, label='Base', color='#a3e4d7', edgecolor='#2c3e50')
     ax3.bar(x_bs + width/2, vram_large, width, label='Large', color='#16a085', edgecolor='#2c3e50')
-    ax3.axhline(y=4096, color='#c0392b', linestyle=':', linewidth=2, label='Local VRAM Limit (4096 MB)')
+    ax3.axhline(y=vram_limit_mb, color='#c0392b', linestyle=':', linewidth=2, label=f'GPU VRAM ({vram_limit_mb:.0f} MB)')
     ax3.set_ylabel('Peak Allocated VRAM (MB)', fontsize=11, fontweight='bold')
     ax3.set_xticks(x_bs)
     ax3.set_xticklabels(['Batch Size = 1', 'Batch Size = 4'], fontsize=10, fontweight='bold')
-    ax3.set_title('Panel C: Peak Memory Allocation vs 4GB Limit', fontsize=12, fontweight='bold', pad=12)
+    ax3.set_title('Panel C: Peak Memory Allocation vs GPU Limit', fontsize=12, fontweight='bold', pad=12)
     ax3.legend(loc='upper left', frameon=True)
     ax3.grid(axis='y', linestyle='--', alpha=0.5)
 
@@ -583,14 +623,15 @@ def benchmark_hardware_and_architecture(
         fig.patch.set_facecolor('#ffffff')
 
         y_idx = np.arange(len(DISEASE_CLASSES))
+        mean_diag_auc = float(diag_df['Test_AUROC'].mean())
         p1.barh(y_idx, diag_df['Test_AUROC'], color='#2b5c8f', height=0.6, edgecolor='#2c3e50')
-        p1.axvline(x=0.8651, color='#e74c3c', linestyle='--', linewidth=2, label='Mean Test AUROC (0.8651)')
+        p1.axvline(x=mean_diag_auc, color='#e74c3c', linestyle='--', linewidth=2, label=f'Mean Test AUROC ({mean_diag_auc:.4f})')
         p1.set_yticks(y_idx)
         p1.set_yticklabels(DISEASE_CLASSES, fontsize=10, fontweight='bold')
         p1.invert_yaxis()
         p1.set_xlim(0.65, 1.0)
         p1.set_xlabel('Test AUROC Score', fontsize=11, fontweight='bold')
-        p1.set_title('Panel A: Per-Class Test AUROC (Large Model, Stage 2 Epoch 13)', fontsize=12, fontweight='bold', pad=12)
+        p1.set_title(f'Panel A: Per-Class Test AUROC (Large Model, Epoch {ckpt_epoch_label})', fontsize=12, fontweight='bold', pad=12)
         p1.grid(axis='x', linestyle='--', alpha=0.5)
         p1.legend(loc='lower left', frameon=True)
 
@@ -637,7 +678,7 @@ def _run_test_inference(ckpt_path: str, data_dir: str, test_csv: str, img_size: 
     from checkpoint_utils import load_checkpoint_safe, extract_state_dict
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    ckpt = load_checkpoint_safe(ckpt_path, device)
+    ckpt = load_checkpoint_safe(ckpt_path, torch.device('cpu'))
     model_size = ckpt.get('model_size', 'large')
     ckpt_img = ckpt.get('img_size', img_size)
     print(f"   • {os.path.basename(ckpt_path)}: model_size={model_size}, img_size={ckpt_img}, "
@@ -650,11 +691,12 @@ def _run_test_inference(ckpt_path: str, data_dir: str, test_csv: str, img_size: 
 
     outer = int(ckpt_img * 1.14)
     margin = (outer - ckpt_img) // 2
-    ds = DatasetGenerator(data_dir, test_csv, transforms.Compose([transforms.Resize((outer, outer))]))
+    ds = DatasetGenerator(data_dir, test_csv, transforms.Compose([transforms.Resize((outer, outer), antialias=True)]))
     dl = FastDataLoader.create_dataloader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
 
-    use_amp = device.type == 'cuda' and torch.cuda.get_device_capability(0) >= (8, 0)
-    amp_dtype = torch.bfloat16 if use_amp else torch.float32
+    compute_cap = torch.cuda.get_device_capability(0) if device.type == 'cuda' else (0, 0)
+    use_amp = device.type == 'cuda' and compute_cap >= (7, 0)
+    amp_dtype = torch.bfloat16 if (use_amp and compute_cap >= (8, 0)) else (torch.float16 if use_amp else torch.float32)
 
     all_p, all_y = [], []
     with torch.no_grad():
@@ -873,11 +915,17 @@ def main():
                         help='(Tùy chọn) thêm checkpoint dạng ten=duong_dan.pth')
     parser.add_argument('--num-workers', type=int, default=8, help='DataLoader workers')
     parser.add_argument('--n-bootstraps', type=int, default=1000, help='Số lần bootstrap')
+    parser.add_argument('--log-file', type=str, default=None, help='Đường dẫn lưu log so sánh mô hình')
 
     args = parser.parse_args()
 
     # Create destination output directory
     os.makedirs(args.save_dir, exist_ok=True)
+    if args.log_file:
+        os.makedirs(os.path.dirname(os.path.abspath(args.log_file)), exist_ok=True)
+        fh = open(args.log_file, 'a', encoding='utf-8', errors='replace', buffering=1)
+        sys.stdout = TeeLogger(sys.stdout, fh)
+        sys.stderr = TeeLogger(sys.stderr, fh)
 
     print("\n" + "=" * 80)
     print("🚀 CHEXNET PRO: COMPREHENSIVE MODEL COMPARISON & BENCHMARK")
@@ -893,15 +941,8 @@ def main():
         save_dir=args.save_dir
     )
 
-    # 2. Run Part 2: Hardware & Architecture Benchmark
-    hw_df, diag_df = benchmark_hardware_and_architecture(
-        img_size=args.img_size,
-        large_ckpt_path=args.large_ckpt,
-        save_dir=args.save_dir,
-        dataset_summary=dataset_summary
-    )
-
-    # 3. Run Part 3: Test Set Evaluation (if not hardware-only)
+    # 2. Run Part 3 first (if full mode) so Part 2 uses real Test AUROCs
+    actual_large_aurocs = None
     if not args.hardware_only:
         models = {'base': args.base_ckpt, 'large': args.large_ckpt}
         if args.large_v1_ckpt:
@@ -921,7 +962,22 @@ def main():
             n_bootstraps=args.n_bootstraps,
             num_workers=args.num_workers,
         )
-    else:
+        pc_csv = os.path.join(args.save_dir, 'test_per_class_auroc_all_systems.csv')
+        if os.path.exists(pc_csv):
+            pc_df = pd.read_csv(pc_csv, index_col=0)
+            if 'large' in pc_df.index:
+                actual_large_aurocs = {d: float(pc_df.loc['large', d]) for d in DISEASE_CLASSES if d in pc_df.columns}
+
+    # 3. Run Part 2: Hardware & Architecture Benchmark
+    hw_df, diag_df = benchmark_hardware_and_architecture(
+        img_size=args.img_size,
+        large_ckpt_path=args.large_ckpt,
+        save_dir=args.save_dir,
+        dataset_summary=dataset_summary,
+        actual_large_aurocs=actual_large_aurocs,
+    )
+
+    if args.hardware_only:
         print("\n" + "=" * 80)
         print("⚡ '--hardware-only' flag set. Skipping Part 3 full test set inference.")
         print(f"   All hardware benchmarks, dataset audit tables, and analytical charts have been generated in:")

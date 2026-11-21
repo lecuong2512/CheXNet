@@ -6,10 +6,14 @@ from typing import Dict, Optional
 
 class TensorCoreConfig:
     @staticmethod
-    def get_optimal_hybrid_config(model_size: str = 'base', image_size: int = 384) -> Dict:
+    def get_optimal_hybrid_config(
+        model_size: str = 'base',
+        image_size: int = 384,
+        grad_checkpointing: Optional[bool] = None,
+    ) -> Dict:
         """
         Tính toán tài nguyên phần cứng cho kiến trúc Lai (ConvNeXtV2 + SwinV2)
-        Hỗ trợ AMP (BF16/FP16) để tối ưu VRAM và throughput trên Tensor Core GPUs.
+        Hỗ trợ AMP (BF16/FP16) để tối ưu VRAM và throughput trên Tensor Core GPUs (40GB / 80GB).
         """
         if not torch.cuda.is_available():
             return {
@@ -22,6 +26,7 @@ class TensorCoreConfig:
                 'has_tensor_cores': False,
                 'use_amp': False,
                 'amp_dtype': torch.float32,
+                'grad_checkpointing': False,
             }
         
         gpu_name = torch.cuda.get_device_name(0)
@@ -29,6 +34,12 @@ class TensorCoreConfig:
         total_memory_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
         
         has_tensor_cores = compute_cap[0] >= 7
+        is_high_vram = total_memory_gb >= 65.0
+        enable_gc = (
+            bool(grad_checkpointing)
+            if grad_checkpointing is not None
+            else (model_size == 'large' and not is_high_vram)
+        )
 
         # AMP: BF16 chỉ dùng trên Ampere+ (compute cap >= 8.0) vì cuDNN
         # convolution kernels yêu cầu phần cứng BF16 thực sự.
@@ -43,31 +54,32 @@ class TensorCoreConfig:
         # Ước tính VRAM tiêu thụ cho mỗi sample (GB)
         # AMP BF16/FP16 giảm ~40% memory cho activations so với FP32
         vram_per_sample_fp32 = {
-            'base':  {256: 0.35, 384: 0.8},
-            'large': {256: 0.8,  384: 1.8}
+            'base':  {256: 0.35, 384: 0.80},
+            'large': {256: 0.80, 384: 1.80},
         }
         vram_per_sample_amp = {
-            'base':  {256: 0.22, 384: 0.50},
-            'large': {256: 0.50, 384: 1.10}
+            'base':  {256: 0.20, 384: 0.45},
+            'large': {256: 0.45, 384: 0.95 if enable_gc else 1.25},
         }
         
         base_model_vram = 2.0 if model_size == 'base' else 5.5
-        # A100 quản lý memory tốt hơn — giữ lại 10% thay vì 15%
-        available_memory = total_memory_gb * 0.90 - base_model_vram
-        available_memory = max(0.5, available_memory)
+        reserve_ratio = 0.92 if is_high_vram else 0.90
+        available_memory = max(0.5, total_memory_gb * reserve_ratio - base_model_vram)
         
         sample_cost_table = vram_per_sample_amp if use_amp else vram_per_sample_fp32
         sample_cost = sample_cost_table[model_size][image_size]
         estimated_batch = int(available_memory / sample_cost)
         
-        # Làm tròn batch size cho Tensor Cores (bội số của 8)
-        if has_tensor_cores and estimated_batch >= 8:
+        # Làm tròn batch size cho Tensor Cores (bội số của 16 nếu >= 32, else bội số của 8)
+        if has_tensor_cores and estimated_batch >= 32:
+            batch_size = (estimated_batch // 16) * 16
+        elif has_tensor_cores and estimated_batch >= 8:
             batch_size = (estimated_batch // 8) * 8
         else:
             batch_size = max(2, estimated_batch)
             
-        # Giới hạn an toàn
-        batch_size = min(batch_size, 128)
+        # Giới hạn an toàn (nới lên 192 cho GPU 80GB+)
+        batch_size = min(batch_size, 192)
 
         return {
             'model_size': model_size,
@@ -79,6 +91,7 @@ class TensorCoreConfig:
             'compute_capability': f"{compute_cap[0]}.{compute_cap[1]}",
             'use_amp': use_amp,
             'amp_dtype': amp_dtype,
+            'grad_checkpointing': enable_gc,
         }
     
     @staticmethod
@@ -102,7 +115,8 @@ class TensorCoreConfig:
         print(f"\n💡 Cấu hình đề xuất cho Hybrid ({config['model_size'].upper()}):")
         print(f"  • Kích thước ảnh: {config['image_size']}x{config['image_size']}")
         print(f"  • Batch Size (per GPU): {config['batch_size']}")
-        
-        if config['model_size'] == 'large' and config['image_size'] == 384:
-            print(f"  ⚠ CẢNH BÁO VRAM: Đã tự động kích hoạt Gradient Checkpointing.")
+        if config.get('grad_checkpointing'):
+            print(f"  ✓ Gradient Checkpointing: ENABLED (tiết kiệm VRAM)")
+        else:
+            print(f"  ⚡ Gradient Checkpointing: DISABLED (tối ưu tốc độ trên GPU VRAM lớn)")
         print("="*80 + "\n")

@@ -9,7 +9,7 @@ class HybridCNNViTModel(nn.Module):
     Hybrid ConvNeXtV2 + SwinV2 for Multi-label Classification with Residual Masking
     """
     def __init__(self, num_classes=15, model_size='base', img_size=384, dropout_rate=0.3,
-                 pretrained=True, drop_path_rate=None, num_msd=5):
+                 pretrained=True, drop_path_rate=None, num_msd=5, grad_checkpointing=None):
         """
         pretrained: True khi TRAIN (cần tải ImageNet weights làm điểm khởi tạo).
                     False khi INFERENCE/BACKEND — chỉ cần đúng "khung" kiến trúc,
@@ -24,6 +24,8 @@ class HybridCNNViTModel(nn.Module):
         num_msd: Số nhánh Multi-Sample Dropout (MSD) ở Classifier Head khi training
                  (giảm phương sai gradient tương đương R-Drop nhưng tốn ~0% thời gian).
                  Khi model.eval(), Dropout tắt hoàn toàn nên kết quả giống hệt 1 nhánh.
+        grad_checkpointing: None (tự động bật cho Large trên GPU < 65 GB VRAM khi train),
+                            hoặc True/False ép buộc bật/tắt.
         """
         super(HybridCNNViTModel, self).__init__()
 
@@ -34,10 +36,7 @@ class HybridCNNViTModel(nn.Module):
                 drop_path_rate = 0.0
         self.num_msd = num_msd
         
-        # Chọn cấu hình cặp Backbone
-        # Lưu ý: ConvNeXtV2 pretrained weights chỉ tồn tại cho một số resolution
-        # cụ thể. Khi img_size không khớp (vd 256), dùng tag gần nhất — timm tự
-        # xử lý resize nội bộ (interpolate position embeddings nếu có).
+        # Chọn cấu hình cặp Backbone khớp độ phân giải ảnh để giữ nguyên native window
         _CONVNEXTV2_TAGS = {
             'large': {
                 384: 'convnextv2_large.fcmae_ft_in22k_in1k_384',
@@ -48,13 +47,23 @@ class HybridCNNViTModel(nn.Module):
                 256: 'convnextv2_base.fcmae_ft_in1k',  # pretrained @224, OK cho 256
             },
         }
+        _SWINV2_TAGS = {
+            'large': {
+                384: 'swinv2_large_window12to24_192to384.ms_in22k_ft_in1k',
+                256: 'swinv2_large_window12to16_192to256.ms_in22k_ft_in1k',
+            },
+            'base': {
+                384: 'swinv2_base_window12to24_192to384.ms_in22k_ft_in1k',
+                256: 'swinv2_base_window12to16_192to256.ms_in22k_ft_in1k',
+            },
+        }
         if model_size == 'large':
             cnn_name = _CONVNEXTV2_TAGS['large'].get(img_size, 'convnextv2_large.fcmae_ft_in22k_in1k_384')
-            swin_name = 'swinv2_large_window12to16_192to256.ms_in22k_ft_in1k'
+            swin_name = _SWINV2_TAGS['large'].get(img_size, 'swinv2_large_window12to24_192to384.ms_in22k_ft_in1k')
             cnn_dim, swin_dim = 1536, 1536
         else: # base
             cnn_name = _CONVNEXTV2_TAGS['base'].get(img_size, 'convnextv2_base.fcmae_ft_in1k')
-            swin_name = 'swinv2_base_window12to16_192to256.ms_in22k_ft_in1k'
+            swin_name = _SWINV2_TAGS['base'].get(img_size, 'swinv2_base_window12to24_192to384.ms_in22k_ft_in1k')
             cnn_dim, swin_dim = 1024, 1024
 
         # 1. Local Feature Extractor (CNN) với Stochastic Depth (drop_path_rate)
@@ -125,8 +134,21 @@ class HybridCNNViTModel(nn.Module):
         self.max_gate_alpha = 0.8
         self.gate_alpha_raw = nn.Parameter(torch.tensor([-0.5]))  # sigmoid(-0.5)*0.8 ≈ 0.30
 
-        # Gradient Checkpointing để tránh OOM khi train Large-Large
-        if model_size == 'large':
+        # Gradient Checkpointing: tự động bật cho Large trên GPU < 65 GB VRAM để tránh OOM,
+        # và tự động tắt trên H100/A100 80GB để tăng tốc backward ~25%.
+        if grad_checkpointing is not None:
+            enable_gc = bool(grad_checkpointing)
+        elif pretrained and model_size == 'large':
+            has_large_gpu = (
+                torch.cuda.is_available()
+                and (torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)) >= 65.0
+            )
+            enable_gc = not has_large_gpu
+        else:
+            enable_gc = False
+        self.grad_checkpointing_enabled = enable_gc
+
+        if enable_gc:
             self.cnn.set_grad_checkpointing(True)
             # Bật grad checkpointing trên swin_full TRƯỚC khi trích xuất layers,
             # timm SwinV2 propagate flag xuống từng SwinTransformerV2Stage.
@@ -221,6 +243,7 @@ class HybridCNNViTModel(nn.Module):
 
     def set_grad_checkpointing(self, enable=True):
         """Bật / tắt gradient checkpointing cho CNN và ViT blocks."""
+        self.grad_checkpointing_enabled = bool(enable)
         if hasattr(self.cnn, 'set_grad_checkpointing'):
             try:
                 self.cnn.set_grad_checkpointing(enable)
