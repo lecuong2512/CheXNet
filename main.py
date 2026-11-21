@@ -49,6 +49,39 @@ from config import TensorCoreConfig
 from checkpoint_utils import load_checkpoint_safe, extract_state_dict
 
 
+class TeeLogger:
+    """Ghi đồng thời stdout/stderr ra console và file log (flush từng lần ghi)."""
+
+    def __init__(self, stream, log_file):
+        self._stream = stream
+        self._log_file = log_file
+
+    def write(self, data):
+        self._stream.write(data)
+        self._log_file.write(data)
+        self._log_file.flush()
+
+    def flush(self):
+        self._stream.flush()
+        self._log_file.flush()
+
+    def isatty(self):
+        return getattr(self._stream, 'isatty', lambda: False)()
+
+    def __getattr__(self, attr):
+        return getattr(self._stream, attr)
+
+
+def setup_tee_logging(log_file_path: str):
+    """Mở file log UTF-8 và gắn TeeLogger vào sys.stdout / sys.stderr."""
+    os.makedirs(os.path.dirname(os.path.abspath(log_file_path)), exist_ok=True)
+    fh = open(log_file_path, 'a', encoding='utf-8', errors='replace', buffering=1)
+    sys.stdout = TeeLogger(sys.stdout, fh)
+    sys.stderr = TeeLogger(sys.stderr, fh)
+    print(f"📝 Logging active -> {log_file_path}")
+    return fh
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Hybrid CNN-ViT Multi-Label Chest X-ray Training & Evaluation")
     parser.add_argument('--mode', type=str, choices=['train', 'resume', 'test', '1', '2', '3'], default=None,
@@ -59,18 +92,30 @@ def parse_args():
                         help="Kích thước ảnh đầu vào (256 hoặc 384, mặc định 384)")
     parser.add_argument('--batch-size', type=int, default=0,
                         help="Batch size (0 = tự động chọn cấu hình tối ưu theo phần cứng)")
+    parser.add_argument('--grad-accum', type=int, default=1,
+                        help="Số bước tích lũy gradient (effective batch size = batch_size * grad_accum)")
+    parser.add_argument('--grad-checkpoint', type=str, choices=['auto', 'true', 'false'], default='auto',
+                        help="Bật/tắt Gradient Checkpointing ('auto' bật cho Large trên GPU <65GB)")
     parser.add_argument('--epochs', type=int, default=15,
-                        help="Số epoch tối đa (mặc định 15 — đủ cho 4-5 ep Stage 1 + 8-10 ep Stage 2)")
+                        help="Số epoch tối đa (mặc định 15 — đủ cho Stage 1 + Stage 2 + Cooldown)")
+    parser.add_argument('--stage1-epochs', type=int, default=0,
+                        help="Ép chuyển sang Stage 2 sau N epochs (0 = tự động theo ngưỡng Dice/AUROC)")
     parser.add_argument('--data-dir', type=str, default='Database', help="Thư mục chứa ảnh")
     parser.add_argument('--train-csv', type=str, default='Dataset/train_list.csv', help="File CSV Train")
     parser.add_argument('--val-csv', type=str, default='Dataset/val_list.csv', help="File CSV Val")
     parser.add_argument('--test-csv', type=str, default='Dataset/test_list.csv', help="File CSV Test")
     parser.add_argument('--model-path', type=str, default=None,
-                        help="Đường dẫn lưu/đọc file model (.pth)")
+                        help="Đường dẫn lưu/đọc file model đầy đủ (_full.pth)")
+    parser.add_argument('--deploy-path', type=str, default=None,
+                        help="Đường dẫn lưu/đọc bản model tối giản triển khai (_deploy.pth)")
     parser.add_argument('--resume-path', type=str, default=None,
                         help="Đường dẫn checkpoint để resume (.pth)")
     parser.add_argument('--save-dir', type=str, default='Results',
                         help="Thư mục lưu kết quả đánh giá (Test mode)")
+    parser.add_argument('--log-dir', type=str, default=None,
+                        help="Thư mục lưu CSV/JSONL/biểu đồ và log quá trình train/test")
+    parser.add_argument('--log-file', type=str, default=None,
+                        help="Đường dẫn file .log chi tiết (mặc định tự sinh trong --log-dir nếu có)")
     parser.add_argument('--preload', action='store_true',
                         help="Đọc trước toàn bộ ảnh vào RAM dưới dạng bytes thô")
     parser.add_argument('--num-workers-preload', type=int, default=8,
@@ -87,9 +132,18 @@ def parse_args():
 def main():
     args = parse_args()
 
+    resolved_log_file = args.log_file
+    if not resolved_log_file and args.log_dir and args.mode is not None:
+        m_low = args.mode.lower()
+        prefix = 'eval' if m_low in ('test', '3') else 'train'
+        tag = args.model_size or 'hybrid'
+        resolved_log_file = os.path.join(args.log_dir, f"{prefix}_{tag}.log")
+    if resolved_log_file:
+        setup_tee_logging(resolved_log_file)
+
     print("\n" + "=" * 80)
     print("Group Project: Hybrid CNN-ViT Multi-Label Chest X-ray Classification")
-    print("Architecture: ConvNeXtV2 & SwinV2 | Residual Masking")
+    print("Architecture: ConvNeXtV2 & SwinV2 | Residual Masking (v3 Optimized)")
     print("=" * 80 + "\n")
 
     if args.mode is not None:
@@ -157,20 +211,30 @@ def runTrain(resume: bool = False, args=None):
     if cli_mode:
         model_size = args.model_size or ckpt_model_size or 'base'
         img_size = args.img_size or ckpt_img_size or 384
-        config = TensorCoreConfig.get_optimal_hybrid_config(model_size, img_size)
+        grad_ckpt_flag = None if args.grad_checkpoint == 'auto' else (args.grad_checkpoint == 'true')
+        config = TensorCoreConfig.get_optimal_hybrid_config(model_size, img_size, grad_checkpointing=grad_ckpt_flag)
         TensorCoreConfig.print_config(config)
         trBatchSize = args.batch_size if args.batch_size > 0 else config['batch_size']
         pathDirData = args.data_dir
         pathFileTrain = args.train_csv
         pathFileVal = args.val_csv
-        default_model_path = f"Trainedmodel/hybrid_{model_size}.pth" if model_size == 'base' else 'Trainedmodel/hybrid_model.pth'
+        default_model_path = f"Trainedmodel/hybrid_{model_size}_full.pth"
         pathModel = args.model_path or default_model_path
+        pathModelDeploy = args.deploy_path
+        logDir = args.log_dir
         preload_images = args.preload
         num_workers_preload = args.num_workers_preload
         trMaxEpoch = args.epochs
         num_workers_train = args.num_workers
         use_torch_compile = args.compile
+        grad_accum_steps = args.grad_accum
+        stage1_max_epochs = args.stage1_epochs if args.stage1_epochs > 0 else None
     else:
+        grad_ckpt_flag = None
+        pathModelDeploy = None
+        logDir = None
+        grad_accum_steps = 1
+        stage1_max_epochs = None
         # ── B. Chọn Backbone
         print("\n🏗️ Chọn cặp Backbone:")
         print("  1. Base-Base (ConvNeXtV2-Base + SwinV2-Base)  — 125.3M params | VRAM 12–16 GB")
@@ -259,6 +323,11 @@ def runTrain(resume: bool = False, args=None):
         resume_path=resume_path,
         use_torch_compile=use_torch_compile,
         num_workers_train=num_workers_train,
+        pathModelDeploy=pathModelDeploy,
+        log_dir=logDir,
+        grad_accum_steps=grad_accum_steps,
+        grad_checkpointing=grad_ckpt_flag,
+        stage1_max_epochs=stage1_max_epochs,
     )
 
 
@@ -301,6 +370,7 @@ def runTest(args=None):
     ckpt = load_checkpoint_safe(pathModel, device)
     ckpt_model_size = ckpt.get('model_size', 'base')
     ckpt_img_size   = ckpt.get('img_size', 384)
+    val_thresholds_ckpt = ckpt.get('optimal_thresholds', None)
     print(f"✅ Checkpoint: epoch={ckpt.get('epoch','?')}, stage={ckpt.get('stage','?')}, "
           f"best_auroc={ckpt.get('best_auroc',0.0):.4f}")
     print(f"   model_size={ckpt_model_size}, img_size={ckpt_img_size}")
@@ -326,88 +396,129 @@ def runTest(args=None):
 
     # ── Build & load model
     print(f"\n🏗️ Đang load model ({model_size.upper()}, {img_size}px)...")
-    model = HybridCNNViTModel(num_classes=15, model_size=model_size, img_size=img_size).to(device)
+    model = HybridCNNViTModel(num_classes=15, model_size=model_size, img_size=img_size, pretrained=False).to(device)
     state_dict = extract_state_dict(ckpt)
-    model.load_state_dict(state_dict)
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
 
-    # ── Dataset test: Resize về int(img_size * 1.14) (438×438 khi img_size=384)
-    # để vừa lấy được CenterCrop (384×384) vừa lấy được Full-View Resize (384×384)
-    # giúp bảo toàn góc sườn hoành (Effusion, Pleural Thickening) và đỉnh phổi (Pneumothorax).
-    outer_size = int(img_size * 1.14)
-    transformTest = transforms.Compose([
-        transforms.Resize((outer_size, outer_size)),
-    ])
-    datasetTest   = DatasetGenerator(pathDirData, pathFileTest, transformTest)
-    test_bs = args.batch_size if (cli_mode and args.batch_size > 0) else 8
-    test_nw = args.num_workers if cli_mode else 4
-    dataLoaderTest = FastDataLoader.create_dataloader(
-        datasetTest, batch_size=test_bs, shuffle=False, num_workers=test_nw
-    )
-
-    print(f"\n🔍 Đang chạy inference với {tta_views}-View Multi-Resolution TTA...")
-    allPreds, allTargets = [], []
-    
+    # ── AMP setup cho Test & Val calibration
     use_amp = device.type == 'cuda'
     if use_amp:
         compute_cap = torch.cuda.get_device_capability(0)
         if compute_cap >= (8, 0):
             amp_dtype = torch.bfloat16
+        elif compute_cap >= (7, 0):
+            amp_dtype = torch.float16
         else:
             use_amp = False
             amp_dtype = torch.float32
     else:
         amp_dtype = torch.float32
 
+    outer_size = int(img_size * 1.14)
+    transformTest = transforms.Compose([
+        transforms.Resize((outer_size, outer_size), antialias=True),
+    ])
+    test_bs = args.batch_size if (cli_mode and args.batch_size > 0) else 8
+    test_nw = args.num_workers if cli_mode else 4
     margin = (outer_size - img_size) // 2
-    
-    with torch.no_grad():
-        from tqdm import tqdm
-        for inputs_outer, targets, _, _ in tqdm(dataLoaderTest, desc=f"Testing+{tta_views}ViewTTA", ncols=100):
-            inputs_outer = inputs_outer.to(device)
-            # View 1: CenterCrop (chuẩn Val)
-            inputs_crop = inputs_outer[:, :, margin:margin + img_size, margin:margin + img_size]
-            with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):
-                logits_c1, _ = model(inputs_crop)
-                probs = torch.sigmoid(logits_c1.float())
 
-                if tta_views >= 2:
-                    # View 2: Horizontal Flip của CenterCrop
-                    logits_c2, _ = model(torch.flip(inputs_crop, dims=[3]))
-                    probs = probs + torch.sigmoid(logits_c2.float())
+    def _run_tta_pass(loader, label_desc, collect_localization=False):
+        preds_list, targets_list, src_list = [], [], []
+        pt_hits, pt_tot = 0, 0
+        sdice_sum, sdice_cnt = 0.0, 0
+        no_finding_idx = CLASS_NAMES.index('No Finding')
+        with torch.no_grad():
+            from tqdm import tqdm
+            for inputs_outer, targets, masks_outer, source_flags in tqdm(loader, desc=label_desc, ncols=100):
+                inputs_outer = inputs_outer.to(device, non_blocking=True)
+                inputs_crop = inputs_outer[:, :, margin:margin + img_size, margin:margin + img_size]
+                with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):
+                    logits_c1, attn_c1 = model(inputs_crop)
+                    probs = torch.sigmoid(logits_c1.float())
+                    if tta_views >= 2:
+                        logits_c2, _ = model(torch.flip(inputs_crop, dims=[3]))
+                        probs = probs + torch.sigmoid(logits_c2.float())
+                    if tta_views >= 4:
+                        inputs_full = F.interpolate(inputs_outer, size=(img_size, img_size), mode='bilinear', align_corners=False)
+                        logits_f1, _ = model(inputs_full)
+                        logits_f2, _ = model(torch.flip(inputs_full, dims=[3]))
+                        probs = probs + torch.sigmoid(logits_f1.float()) + torch.sigmoid(logits_f2.float())
+                preds_list.append((probs / float(tta_views)).cpu())
+                targets_list.append(targets.cpu())
+                src_list.append(source_flags.cpu())
 
-                if tta_views >= 4:
-                    # View 3 & 4: Full-image Resize (giữ trọn vẹn rìa phổi & góc sườn hoành) + Flip
-                    inputs_full = F.interpolate(inputs_outer, size=(img_size, img_size), mode='bilinear', align_corners=False)
-                    logits_f1, _ = model(inputs_full)
-                    logits_f2, _ = model(torch.flip(inputs_full, dims=[3]))
-                    probs = probs + torch.sigmoid(logits_f1.float()) + torch.sigmoid(logits_f2.float())
+                if collect_localization and (source_flags == 1).any():
+                    vin_idx = (source_flags == 1).nonzero(as_tuple=True)[0]
+                    masks_crop = masks_outer[vin_idx, :, margin:margin + img_size, margin:margin + img_size].to(device)
+                    attn_vin = attn_c1[vin_idx].float()
+                    attn_up = F.interpolate(attn_vin, size=(img_size, img_size), mode='bilinear', align_corners=False)
+                    for b_i in range(masks_crop.shape[0]):
+                        for c_i in range(masks_crop.shape[1]):
+                            if c_i == no_finding_idx:
+                                continue
+                            gt_m = masks_crop[b_i, c_i]
+                            if gt_m.sum() <= 0:
+                                continue
+                            pr_a = attn_up[b_i, c_i]
+                            flat_idx = int(torch.argmax(pr_a).item())
+                            y_pk, x_pk = divmod(flat_idx, img_size)
+                            if gt_m[y_pk, x_pk] > 0.5:
+                                pt_hits += 1
+                            pt_tot += 1
+                            inter = (pr_a * gt_m).sum().item()
+                            denom = pr_a.sum().item() + gt_m.sum().item() + 1e-4
+                            sdice_sum += (2.0 * inter + 1e-4) / denom
+                            sdice_cnt += 1
 
-            avg_probs = probs / float(tta_views)
-            allPreds.append(avg_probs.cpu())
-            allTargets.append(targets.cpu())
+        return (
+            torch.cat(preds_list, dim=0).numpy(),
+            torch.cat(targets_list, dim=0).numpy(),
+            torch.cat(src_list, dim=0).numpy(),
+            pt_hits,
+            pt_tot,
+            sdice_sum,
+            sdice_cnt,
+        )
 
-    allPreds   = torch.cat(allPreds,   dim=0).numpy()
-    allTargets = torch.cat(allTargets, dim=0).numpy()
+    from sklearn.metrics import f1_score, precision_recall_curve, average_precision_score, roc_curve
+    import pandas as pd
 
-    # Lưu xác suất dự đoán và nhãn thật để compare_models.py có thể ensemble / so sánh trực tiếp
+    # ── Ngưỡng quyết định lấy từ Validation (KHÔNG rò rỉ dữ liệu Test)
+    optimal_thresholds = None
+    if val_thresholds_ckpt is not None and len(val_thresholds_ckpt) == len(CLASS_NAMES):
+        optimal_thresholds = np.array(val_thresholds_ckpt, dtype=np.float32)
+        print(f"\n📌 Dùng Optimal Thresholds đã hiệu chỉnh trên Val (từ checkpoint): {[round(float(x), 3) for x in optimal_thresholds]}")
+    elif cli_mode and getattr(args, 'val_csv', None) and os.path.isfile(args.val_csv):
+        print(f"\n📌 Checkpoint thiếu optimal_thresholds — đang tính Youden Thr* trên Val CSV ({args.val_csv})...")
+        datasetValCal = DatasetGenerator(pathDirData, args.val_csv, transformTest)
+        loaderValCal = FastDataLoader.create_dataloader(datasetValCal, batch_size=test_bs, shuffle=False, num_workers=test_nw)
+        valPredsCal, valTargetsCal, _, _, _, _, _ = _run_tta_pass(loaderValCal, "Calibrating Val Thresholds", collect_localization=False)
+        cal_thrs = []
+        for i in range(valPredsCal.shape[1]):
+            try:
+                fpr_v, tpr_v, thr_v = roc_curve(valTargetsCal[:, i], valPredsCal[:, i])
+                cal_thrs.append(float(np.clip(thr_v[int(np.argmax(tpr_v - fpr_v))], 0.01, 0.99)))
+            except Exception:
+                cal_thrs.append(0.5)
+        optimal_thresholds = np.array(cal_thrs, dtype=np.float32)
+    else:
+        print("\n⚠️  Không có Val optimal_thresholds — dùng ngưỡng mặc định 0.50 (không tính trên Test để tránh rò rỉ).")
+        optimal_thresholds = np.full(len(CLASS_NAMES), 0.5, dtype=np.float32)
+
+    datasetTest = DatasetGenerator(pathDirData, pathFileTest, transformTest)
+    dataLoaderTest = FastDataLoader.create_dataloader(
+        datasetTest, batch_size=test_bs, shuffle=False, num_workers=test_nw
+    )
+
+    print(f"\n🔍 Đang chạy Test inference với {tta_views}-View Multi-Resolution TTA...")
+    allPreds, allTargets, allSources, pt_hits, pt_tot, sdice_sum, sdice_cnt = _run_tta_pass(
+        dataLoaderTest, f"Testing+{tta_views}ViewTTA", collect_localization=True
+    )
+
     np.save(os.path.join(save_dir, f'preds_{model_size}.npy'), allPreds)
     np.save(os.path.join(save_dir, 'targets_test.npy'), allTargets)
 
-    # ── Per-class optimal threshold (Youden's J statistic)
-    from sklearn.metrics import f1_score, precision_recall_curve, average_precision_score, roc_curve
-    
-    optimal_thresholds = []
-    for i in range(allPreds.shape[1]):
-        try:
-            fpr, tpr, thresholds_roc = roc_curve(allTargets[:, i], allPreds[:, i])
-            j_scores = tpr - fpr
-            best_idx = np.argmax(j_scores)
-            optimal_thresholds.append(thresholds_roc[best_idx])
-        except Exception:
-            optimal_thresholds.append(0.5)
-    optimal_thresholds = np.array(optimal_thresholds)
-    
     allBinary_fixed = (allPreds >= 0.5).astype(int)
     allBinary_optimal = (allPreds >= optimal_thresholds[None, :]).astype(int)
 
@@ -415,70 +526,120 @@ def runTest(args=None):
     print("\n" + "=" * 80)
     print(f"📊 KẾT QUẢ KIỂM THỬ ({model_size.upper()}, {img_size}px, {tta_views}-View TTA)")
     print("=" * 80)
-    print(f"  {'Bệnh':<22} {'AUROC':>8} {'PR-AUC':>8} {'Thr*':>6} {'F1@0.5':>8} {'F1@Thr*':>8}")
-    print("  " + "-" * 66)
-    aurocs, pr_aucs = [], []
+    print(f"  {'Bệnh':<22} {'AUROC':>8} {'PR-AUC':>8} {'ValThr*':>8} {'F1@0.5':>8} {'F1@Thr*':>8} {'Pos':>6}")
+    print("  " + "-" * 74)
+    aurocs, pr_aucs, f1_fixed_list, f1_opt_list, pos_counts = [], [], [], [], []
+    per_class_rows = []
     for i, name in enumerate(CLASS_NAMES):
         try:
             auc = roc_auc_score(allTargets[:, i], allPreds[:, i])
         except Exception:
             auc = float('nan')
         try:
-            pr_auc = average_precision_score(allTargets[:, i], allPreds[:, i])
+            pr_auc = average_precision_score(allTargets[:, i], allPreds[:, i]) if allTargets[:, i].sum() > 0 else float('nan')
         except Exception:
             pr_auc = float('nan')
-        aurocs.append(auc)
-        pr_aucs.append(pr_auc)
+        pos_cnt = int(allTargets[:, i].sum())
         f1_fixed = f1_score(allTargets[:, i], allBinary_fixed[:, i], zero_division=0)
         f1_opt = f1_score(allTargets[:, i], allBinary_optimal[:, i], zero_division=0)
-        print(f"  {name:<22} {auc:>8.4f} {pr_auc:>8.4f} {optimal_thresholds[i]:>6.3f} {f1_fixed:>8.4f} {f1_opt:>8.4f}")
-    
+        aurocs.append(auc)
+        pr_aucs.append(pr_auc)
+        f1_fixed_list.append(f1_fixed)
+        f1_opt_list.append(f1_opt)
+        pos_counts.append(pos_cnt)
+        print(f"  {name:<22} {auc:>8.4f} {pr_auc:>8.4f} {optimal_thresholds[i]:>8.3f} {f1_fixed:>8.4f} {f1_opt:>8.4f} {pos_cnt:>6}")
+        per_class_rows.append({
+            'Disease': name,
+            'AUROC': round(float(auc), 5),
+            'PR_AUC': round(float(pr_auc), 5),
+            'Val_Thr': round(float(optimal_thresholds[i]), 5),
+            'F1_at_0.5': round(float(f1_fixed), 5),
+            'F1_at_ValThr': round(float(f1_opt), 5),
+            'Support_Pos': pos_cnt,
+        })
+
     mean_auroc = float(np.nanmean(aurocs))
+    mean_auroc_14 = float(np.nanmean(aurocs[1:]))
     mean_pr_auc = float(np.nanmean(pr_aucs))
-    print("  " + "-" * 66)
-    print(f"  {'Mean (15 classes)':<22} {mean_auroc:>8.4f} {mean_pr_auc:>8.4f}")
-    print(f"  {'Mean (14 diseases)':<22} {float(np.nanmean(aurocs[1:])):>8.4f} {float(np.nanmean(pr_aucs[1:])):>8.4f}")
+    mean_pr_auc_14 = float(np.nanmean(pr_aucs[1:]))
+    print("  " + "-" * 74)
+    print(f"  {'Mean (15 classes)':<22} {mean_auroc:>8.4f} {mean_pr_auc:>8.4f} {'-':>8} {float(np.mean(f1_fixed_list)):>8.4f} {float(np.mean(f1_opt_list)):>8.4f}")
+    print(f"  {'Mean (14 diseases)':<22} {mean_auroc_14:>8.4f} {mean_pr_auc_14:>8.4f}")
 
-    # ── Bootstrap 95% CI cho Mean AUROC
-    print("\n📈 Bootstrap 95% Confidence Intervals (N=1000):")
-    n_bootstrap = 1000
-    rng = np.random.RandomState(42)
-    boot_aurocs = []
-    boot_pr_aucs = []
-    n_samples = len(allTargets)
-    for _ in range(n_bootstrap):
-        indices = rng.randint(0, n_samples, size=n_samples)
-        boot_gt = allTargets[indices]
-        boot_pred = allPreds[indices]
-        try:
-            boot_auroc = np.nanmean([
-                roc_auc_score(boot_gt[:, i], boot_pred[:, i])
-                for i in range(boot_gt.shape[1])
-                if len(np.unique(boot_gt[:, i])) > 1
-            ])
-            boot_aurocs.append(boot_auroc)
-        except Exception:
-            pass
-        try:
-            boot_pr = np.nanmean([
-                average_precision_score(boot_gt[:, i], boot_pred[:, i])
-                for i in range(boot_gt.shape[1])
-                if boot_gt[:, i].sum() > 0
-            ])
-            boot_pr_aucs.append(boot_pr)
-        except Exception:
-            pass
-    
-    auroc_ci = np.percentile(boot_aurocs, [2.5, 97.5])
-    pr_auc_ci = np.percentile(boot_pr_aucs, [2.5, 97.5])
-    print(f"  Mean AUROC:  {mean_auroc:.4f} [{auroc_ci[0]:.4f}, {auroc_ci[1]:.4f}]")
-    print(f"  Mean PR-AUC: {mean_pr_auc:.4f} [{pr_auc_ci[0]:.4f}, {pr_auc_ci[1]:.4f}]")
+    per_class_csv = os.path.join(save_dir, f'test_per_class_metrics_{model_size}.csv')
+    pd.DataFrame(per_class_rows).to_csv(per_class_csv, index=False)
+    print(f"\n💾 Per-class metrics CSV: {per_class_csv}")
 
-    # ── Lưu optimal thresholds vào file riêng để predict_single.py dùng
+    def _compute_split_metrics(sub_y, sub_p, split_name):
+        if len(sub_y) == 0:
+            return None
+        s_aucs = [roc_auc_score(sub_y[:, c], sub_p[:, c]) if len(np.unique(sub_y[:, c])) > 1 else np.nan for c in range(sub_y.shape[1])]
+        s_prs = [average_precision_score(sub_y[:, c], sub_p[:, c]) if sub_y[:, c].sum() > 0 else np.nan for c in range(sub_y.shape[1])]
+        rng_s = np.random.RandomState(42)
+        b_aucs, b_prs = [], []
+        n_s = len(sub_y)
+        for _ in range(1000):
+            idx_s = rng_s.randint(0, n_s, size=n_s)
+            gy, gp = sub_y[idx_s], sub_p[idx_s]
+            try:
+                b_aucs.append(np.nanmean([roc_auc_score(gy[:, c], gp[:, c]) for c in range(gy.shape[1]) if len(np.unique(gy[:, c])) > 1]))
+            except Exception:
+                pass
+            try:
+                b_prs.append(np.nanmean([average_precision_score(gy[:, c], gp[:, c]) for c in range(gy.shape[1]) if gy[:, c].sum() > 0]))
+            except Exception:
+                pass
+        ci_auc = np.percentile(b_aucs, [2.5, 97.5]) if b_aucs else [float('nan'), float('nan')]
+        ci_pr = np.percentile(b_prs, [2.5, 97.5]) if b_prs else [float('nan'), float('nan')]
+        return {
+            'Split': split_name,
+            'Num_Images': int(n_s),
+            'Mean_AUROC_15': round(float(np.nanmean(s_aucs)), 5),
+            'Mean_AUROC_14': round(float(np.nanmean(s_aucs[1:])), 5),
+            'Mean_PRAUC_15': round(float(np.nanmean(s_prs)), 5),
+            'Mean_PRAUC_14': round(float(np.nanmean(s_prs[1:])), 5),
+            'Bootstrap_AUROC_CI_Low': round(float(ci_auc[0]), 5),
+            'Bootstrap_AUROC_CI_High': round(float(ci_auc[1]), 5),
+            'Bootstrap_PRAUC_CI_Low': round(float(ci_pr[0]), 5),
+            'Bootstrap_PRAUC_CI_High': round(float(ci_pr[1]), 5),
+            'Pointing_Game_Acc': round(float(pt_hits / pt_tot), 5) if (pt_tot > 0 and split_name in ('Full_Hybrid', 'VinDr_CXR')) else None,
+            'Soft_Mask_Dice': round(float(sdice_sum / sdice_cnt), 5) if (sdice_cnt > 0 and split_name in ('Full_Hybrid', 'VinDr_CXR')) else None,
+        }
+
+    breakdown_rows = []
+    full_m = _compute_split_metrics(allTargets, allPreds, 'Full_Hybrid')
+    if full_m:
+        breakdown_rows.append(full_m)
+    nih_mask = (allSources == 0)
+    if nih_mask.any():
+        nih_m = _compute_split_metrics(allTargets[nih_mask], allPreds[nih_mask], 'NIH')
+        if nih_m:
+            breakdown_rows.append(nih_m)
+    vin_mask = (allSources == 1)
+    if vin_mask.any():
+        vin_m = _compute_split_metrics(allTargets[vin_mask], allPreds[vin_mask], 'VinDr_CXR')
+        if vin_m:
+            breakdown_rows.append(vin_m)
+
+    print("\n📈 Phân tách theo nguồn dữ liệu (Bootstrap 95% CI, N=1000) & Localization Audit:")
+    for bm in breakdown_rows:
+        loc_info = (
+            f" | Pointing={bm['Pointing_Game_Acc']:.4f} ({pt_hits}/{pt_tot}) | SoftDice={bm['Soft_Mask_Dice']:.4f}"
+            if bm['Pointing_Game_Acc'] is not None else ""
+        )
+        print(
+            f"  • {bm['Split']:<12} (N={bm['Num_Images']:,}): "
+            f"AUROC15={bm['Mean_AUROC_15']:.4f} [{bm['Bootstrap_AUROC_CI_Low']:.4f},{bm['Bootstrap_AUROC_CI_High']:.4f}] | "
+            f"AUROC14={bm['Mean_AUROC_14']:.4f} | PR-AUC15={bm['Mean_PRAUC_15']:.4f}{loc_info}"
+        )
+    breakdown_csv = os.path.join(save_dir, f'test_source_breakdown_{model_size}.csv')
+    pd.DataFrame(breakdown_rows).to_csv(breakdown_csv, index=False)
+    print(f"💾 Source breakdown CSV: {breakdown_csv}")
+
+    # ── Lưu Val optimal thresholds vào file riêng
     thresholds_path = os.path.join(save_dir, 'optimal_thresholds.npy')
     np.save(thresholds_path, optimal_thresholds)
-    print(f"\n💾 Đã lưu per-class optimal thresholds tại: {thresholds_path}")
-    print(f"   Dùng cho predict_single.py để thay thế threshold cố định 0.5")
+    print(f"\n💾 Đã lưu Val optimal thresholds tại: {thresholds_path}")
 
     allBinary = allBinary_fixed
 
@@ -497,6 +658,7 @@ def runTest(args=None):
     ax.set_ylim(0, 1.05)
     ax.set_ylabel('AUROC')
     ax.set_title(f'Per-class AUROC trên Test Set ({model_size.upper()})')
+    ax.set_xticks(range(len(CLASS_NAMES)))
     ax.set_xticklabels(CLASS_NAMES, rotation=35, ha='right', fontsize=9)
     ax.legend(); ax.grid(axis='y', alpha=0.3)
     plt.tight_layout()

@@ -48,6 +48,7 @@ class DatasetGenerator(Dataset):
         self.cache_images = cache_images
         self.image_cache = {} if cache_images else None
         self.bytes_cache = None  # chỉ được gán dict thật nếu preload_images=True
+        self._normalize = transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 
         print(f"Loading dataset from: {pathDatasetFile}")
         self.listImagePaths, self.listImageLabels, self.listImageMasks, self.sources = self._load_dataset_file(pathDatasetFile)
@@ -236,46 +237,43 @@ class DatasetGenerator(Dataset):
                 image = Image.new('RGB', (224, 224), color='black')
         
         label = self.listImageLabels[index]
-        source = self.sources[index]
         mask_coords_per_class = self.listImageMasks[index]  # dict {disease_idx: [(x1,y1,x2,y2),...]}
 
-        # 1. Tạo Binary Mask NHIỀU KÊNH (1 kênh / bệnh) từ coordinates.
-        # Mỗi kênh chỉ chứa bbox của ĐÚNG bệnh tương ứng - không trộn lẫn vùng
-        # tổn thương giữa các bệnh khác nhau, phục vụ kiến trúc 15 attention map
-        # (1 map riêng cho mỗi bệnh trong DISEASE_COLUMNS).
-        W_orig, H_orig = image.size
-        mask_channels = []
-        for disease_idx in range(self.NUM_CLASSES):
-            ch_mask = Image.new('L', (W_orig, H_orig), 0)
-            boxes = mask_coords_per_class.get(disease_idx) if mask_coords_per_class else None
-            if boxes:
-                draw = ImageDraw.Draw(ch_mask)
-                for box in boxes:
-                    draw.rectangle([box[0], box[1], box[2], box[3]], fill=255)
-            mask_channels.append(transforms.ToTensor()(ch_mask))
-        mask_tensor_multi = torch.cat(mask_channels, dim=0)  # [NUM_CLASSES, H_orig, W_orig]
-
-        # 2. Áp dụng biến đổi chung cho cả Ảnh và Mask để đồng bộ
-        normalize = transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-        if self.transform:
-            image_tensor = transforms.ToTensor()(image)
-            
-            # Ghép ảnh (3 kênh) + mask đa kênh (NUM_CLASSES kênh) để qua transform
-            # hình học cùng lúc (RandomRotation/Affine/Crop phải áp dụng giống hệt
-            # nhau cho ảnh và toàn bộ các kênh mask để giữ đồng bộ không gian)
-            combined = torch.cat([image_tensor, mask_tensor_multi], dim=0)
-            combined = self.transform(combined)
-            
-            image = combined[:3, :, :]
-            mask = combined[3:, :, :]  # [NUM_CLASSES, H, W]
-            # Re-binarize mask sau geometric transforms (bilinear interpolation
-            # làm blur giá trị 0/1 thành giá trị trung gian — threshold 0.5
-            # khôi phục lại binary mask chính xác)
-            mask = (mask > 0.5).float()
-            image = normalize(image)
+        # 1. Đường nhanh cho ảnh không có bounding box (~75%+ dataset NIH/VinDr không box):
+        #    Tránh tạo 15 ảnh PIL rỗng + 15 lần ToTensor mỗi sample, giảm ~75% tải CPU worker.
+        image_tensor = transforms.ToTensor()(image)
+        if not mask_coords_per_class:
+            if self.transform:
+                image = self.transform(image_tensor)
+            else:
+                image = image_tensor
+            mask = torch.zeros((self.NUM_CLASSES, image.shape[1], image.shape[2]), dtype=torch.float32)
+            image = self._normalize(image)
         else:
-            image = normalize(transforms.ToTensor()(image))
-            mask = mask_tensor_multi
+            # 2. Tạo Binary Mask NHIỀU KÊNH trực tiếp trên Tensor cho ảnh VinDr có bbox
+            W_orig, H_orig = image.size
+            mask_tensor_multi = torch.zeros((self.NUM_CLASSES, H_orig, W_orig), dtype=torch.float32)
+            for disease_idx, boxes in mask_coords_per_class.items():
+                if not boxes:
+                    continue
+                for box in boxes:
+                    x1, y1, x2, y2 = box
+                    x1_i = max(0, min(W_orig, int(round(min(x1, x2)))))
+                    x2_i = max(0, min(W_orig, int(round(max(x1, x2)))))
+                    y1_i = max(0, min(H_orig, int(round(min(y1, y2)))))
+                    y2_i = max(0, min(H_orig, int(round(max(y1, y2)))))
+                    if x2_i > x1_i and y2_i > y1_i:
+                        mask_tensor_multi[disease_idx, y1_i:y2_i, x1_i:x2_i] = 1.0
+
+            if self.transform:
+                combined = torch.cat([image_tensor, mask_tensor_multi], dim=0)
+                combined = self.transform(combined)
+                image = self._normalize(combined[:3, :, :])
+                # Re-binarize mask sau geometric transforms (bilinear interpolation làm blur nhẹ)
+                mask = (combined[3:, :, :] > 0.5).float()
+            else:
+                image = self._normalize(image_tensor)
+                mask = mask_tensor_multi
 
         source_flag = self.source_flags[index]
         return image, label, mask, source_flag
