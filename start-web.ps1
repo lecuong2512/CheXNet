@@ -4,6 +4,28 @@ $runtime = Join-Path $projectRoot '.runtime'
 New-Item -ItemType Directory -Path $runtime -Force | Out-Null
 $node = (Get-Command node.exe).Source
 $python = Join-Path $projectRoot '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) {
+    $dotGit = Join-Path $projectRoot '.git'
+    if (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+        $firstLine = (Get-Content -LiteralPath $dotGit -TotalCount 1).Trim()
+        if ($firstLine -match '^gitdir:\s*(.+)$') {
+            $gitDir = $Matches[1].Trim()
+            if (-not [System.IO.Path]::IsPathRooted($gitDir)) {
+                $gitDir = [System.IO.Path]::GetFullPath((Join-Path $projectRoot $gitDir))
+            }
+            $commonDirFile = Join-Path $gitDir 'commondir'
+            if (Test-Path -LiteralPath $commonDirFile -PathType Leaf) {
+                $commonRel = (Get-Content -LiteralPath $commonDirFile -Raw).Trim()
+                $commonAbs = [System.IO.Path]::GetFullPath((Join-Path $gitDir $commonRel))
+                $mainRepo = Split-Path $commonAbs -Parent
+                $mainPython = Join-Path $mainRepo '.venv\Scripts\python.exe'
+                if (Test-Path -LiteralPath $mainPython -PathType Leaf) {
+                    $python = $mainPython
+                }
+            }
+        }
+    }
+}
 if (-not (Test-Path -LiteralPath $python)) { throw 'Create .venv and install the Python requirements first.' }
 if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'Backend\dist\server.js'))) { throw 'Run yarn build in Backend first.' }
 

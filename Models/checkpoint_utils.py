@@ -1,9 +1,10 @@
 # checkpoint_utils.py
 # Tiện ích load & lưu checkpoint dùng chung, hỗ trợ dual checkpoint (full + deploy).
+import math
 import os
 import torch
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 DEFAULT_CLASS_NAMES = [
@@ -12,6 +13,65 @@ DEFAULT_CLASS_NAMES = [
     'Consolidation', 'Edema', 'Emphysema', 'Fibrosis',
     'Pleural_Thickening', 'Hernia',
 ]
+
+
+def resolve_project_roots(project_root: str) -> List[str]:
+    """
+    Trả về danh sách các thư mục gốc hợp lệ theo thứ tự ưu tiên:
+    1. Thư mục hiện tại (worktree hoặc kho chính)
+    2. Biến môi trường CHEXNET_WEIGHTS_ROOT (nếu có)
+    3. Thư mục kho Git chính đọc qua file `.git` -> `commondir` (khi đang chạy từ git worktree)
+    """
+    roots: List[str] = []
+
+    def _add(candidate: Optional[str]) -> None:
+        if not candidate:
+            return
+        norm = os.path.abspath(candidate)
+        if os.path.isdir(norm) and norm not in roots:
+            roots.append(norm)
+
+    _add(project_root)
+    env_root = os.environ.get('CHEXNET_WEIGHTS_ROOT', '').strip()
+    if env_root:
+        _add(env_root)
+
+    # Nếu project_root là git worktree, `.git` là một file chứa `gitdir: .../.git/worktrees/<name>`
+    dot_git = os.path.join(os.path.abspath(project_root), '.git')
+    if os.path.isfile(dot_git):
+        try:
+            with open(dot_git, 'r', encoding='utf-8') as f:
+                first_line = f.readline().strip()
+            if first_line.lower().startswith('gitdir:'):
+                gitdir = first_line.split(':', 1)[1].strip()
+                if not os.path.isabs(gitdir):
+                    gitdir = os.path.abspath(os.path.join(project_root, gitdir))
+                commondir_file = os.path.join(gitdir, 'commondir')
+                if os.path.isfile(commondir_file):
+                    with open(commondir_file, 'r', encoding='utf-8') as cf:
+                        commondir = cf.read().strip()
+                    common_abs = os.path.abspath(os.path.join(gitdir, commondir))
+                    if os.path.basename(common_abs) == '.git':
+                        _add(os.path.dirname(common_abs))
+        except OSError:
+            pass
+
+    return roots
+
+
+def resolve_weight_path(project_root: str, relative_candidates: Sequence[str]) -> Optional[str]:
+    """Tìm đường dẫn file trọng số tồn tại đầu tiên trên danh sách project roots."""
+    roots = resolve_project_roots(project_root)
+    for rel in relative_candidates:
+        if not rel:
+            continue
+        if os.path.isabs(rel) and os.path.isfile(rel):
+            return rel
+        for root in roots:
+            candidate = os.path.join(root, rel)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
 
 
 def _to_float_list(values: Any) -> Optional[list]:
@@ -25,25 +85,54 @@ def _to_float_list(values: Any) -> Optional[list]:
     return [float(x) for x in values]
 
 
-def load_checkpoint_safe(path, device=None):
+def extract_optimal_thresholds(ckpt: Any, expected_len: int = 15) -> Optional[List[float]]:
     """
-    Load checkpoint an toàn: thử weights_only=True trước, fallback về False.
-    Tự động xử lý numpy scalar safe globals.
+    Trích xuất và kiểm tra tính hợp lệ của `optimal_thresholds` nhúng trong checkpoint.
+    Chỉ trả về danh sách float khi đủ `expected_len` phần tử hữu hạn trong khoảng (0.0, 1.0).
+    """
+    if not isinstance(ckpt, dict):
+        return None
+    raw = ckpt.get('optimal_thresholds')
+    vals = _to_float_list(raw)
+    if vals is None or len(vals) != int(expected_len):
+        return None
+    if not all(isinstance(v, float) and math.isfinite(v) and 0.0 < v < 1.0 for v in vals):
+        return None
+    return vals
+
+
+def load_checkpoint_safe(path, device=None, return_meta: bool = False):
+    """
+    Load checkpoint an toàn: thử `weights_only=True` thuần trước, tiếp theo thử đăng ký
+    numpy scalar safe globals với `weights_only=True`, và chỉ fallback `weights_only=False`
+    khi thực sự cần. Nếu `return_meta=True` trả về `(ckpt, {"weights_only_loaded": bool})`.
     """
     if device is None:
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
+
+    ckpt = None
+    weights_only_loaded = False
     try:
-        import numpy as _np
-        from torch import serialization
-        try:
-            _scalar_cls = _np._core.multiarray.scalar
-        except AttributeError:
-            _scalar_cls = _np.core.multiarray.scalar
-        serialization.add_safe_globals([_scalar_cls])
-        return torch.load(path, map_location=device, weights_only=True)
+        ckpt = torch.load(path, map_location=device, weights_only=True)
+        weights_only_loaded = True
     except Exception:
-        return torch.load(path, map_location=device, weights_only=False)
+        try:
+            import numpy as _np
+            from torch import serialization
+            try:
+                _scalar_cls = _np._core.multiarray.scalar
+            except AttributeError:
+                _scalar_cls = _np.core.multiarray.scalar
+            serialization.add_safe_globals([_scalar_cls])
+            ckpt = torch.load(path, map_location=device, weights_only=True)
+            weights_only_loaded = True
+        except Exception:
+            ckpt = torch.load(path, map_location=device, weights_only=False)
+            weights_only_loaded = False
+
+    if return_meta:
+        return ckpt, {'weights_only_loaded': weights_only_loaded}
+    return ckpt
 
 
 def extract_state_dict(ckpt, strip_module_prefix=True):

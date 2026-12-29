@@ -5,9 +5,9 @@ FPN Decoder (Lateral + Merge),"9,965,568","22,419,456",2.25x
 Attention Head (15-channel),"2,363,919","3,543,567",1.50x
 "Classifier, Projection & Gate","15,376","23,056",1.50x
 TOTAL PARAMETERS,"125,263,967","279,118,207",2.23x
-"Inference Latency (BS=1, ms/img)",35.99 ms,62.54 ms,1.74x
-"Throughput (BS=1, img/sec)",27.78 img/s,15.99 img/s,0.58x
-"Peak VRAM (BS=1, MB)",764.8 MB,1674.1 MB,2.19x
-"Inference Latency (BS=4, ms/img)",28.18 ms,48.62 ms,1.73x
-"Throughput (BS=4, img/sec)",35.48 img/s,20.57 img/s,0.58x
-"Peak VRAM (BS=4, MB)",829.4 MB,1775.4 MB,2.14x
+"Inference Latency (BS=1, ms/img)",7.82 ms,7.86 ms,1.01x
+"Throughput (BS=1, img/sec)",127.90 img/s,127.16 img/s,0.99x
+"Peak VRAM (BS=1, MB)",786.2 MB,1718.4 MB,2.19x
+"Inference Latency (BS=4, ms/img)",2.51 ms,3.77 ms,1.50x
+"Throughput (BS=4, img/sec)",397.81 img/s,265.10 img/s,0.67x
+"Peak VRAM (BS=4, MB)",846.0 MB,1786.0 MB,2.11x

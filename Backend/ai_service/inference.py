@@ -78,6 +78,7 @@ class CheXNetInference:
                 "contractVersion": 2,
                 "classification": classification,
                 "device": str(getattr(hybrid, "device", "unknown")),
+                "modelInfo": dict(getattr(hybrid, "current_model_info", {}) or {}),
                 "detectorStatus": (
                     "detections" if analysis.get("yolo_detections") else
                     "loaded-unconfirmed" if getattr(getattr(hybrid, "yolo_detector", None), "available", False)

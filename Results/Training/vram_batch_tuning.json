@@ -1,0 +1,101 @@
+{
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "vram_gb": 39.49,
+  "results": [
+    {
+      "model_size": "base",
+      "grad_ckpt": false,
+      "batch_size": 32,
+      "status": "ok",
+      "peak_alloc_gb": 24.87,
+      "peak_reserved_gb": 26.22,
+      "vram_pct": 66.4,
+      "step_ms": 394.9,
+      "img_per_sec": 81.0
+    },
+    {
+      "model_size": "base",
+      "grad_ckpt": false,
+      "batch_size": 48,
+      "status": "ok",
+      "peak_alloc_gb": 35.92,
+      "peak_reserved_gb": 37.69,
+      "vram_pct": 95.4,
+      "step_ms": 564.7,
+      "img_per_sec": 85.0
+    },
+    {
+      "model_size": "base",
+      "grad_ckpt": false,
+      "batch_size": 64,
+      "status": "OOM"
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 16,
+      "status": "ok",
+      "peak_alloc_gb": 21.8,
+      "peak_reserved_gb": 23.04,
+      "vram_pct": 58.3,
+      "step_ms": 329.9,
+      "img_per_sec": 48.5
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 24,
+      "status": "ok",
+      "peak_alloc_gb": 29.95,
+      "peak_reserved_gb": 32.86,
+      "vram_pct": 83.2,
+      "step_ms": 464.2,
+      "img_per_sec": 51.7
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 32,
+      "status": "OOM"
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": true,
+      "batch_size": 24,
+      "status": "ok",
+      "peak_alloc_gb": 20.13,
+      "peak_reserved_gb": 22.83,
+      "vram_pct": 57.8,
+      "step_ms": 569.0,
+      "img_per_sec": 42.2
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": true,
+      "batch_size": 32,
+      "status": "ok",
+      "peak_alloc_gb": 24.91,
+      "peak_reserved_gb": 25.48,
+      "vram_pct": 64.5,
+      "step_ms": 733.7,
+      "img_per_sec": 43.6
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": true,
+      "batch_size": 48,
+      "status": "ok",
+      "peak_alloc_gb": 34.5,
+      "peak_reserved_gb": 37.41,
+      "vram_pct": 94.7,
+      "step_ms": 1065.7,
+      "img_per_sec": 45.0
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": true,
+      "batch_size": 64,
+      "status": "OOM"
+    }
+  ]
+}

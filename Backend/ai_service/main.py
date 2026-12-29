@@ -36,6 +36,8 @@ def initialize_web_validation():
     try:
         reference_store = ReferenceStore(hybrid.cbir_finder,
             os.environ.get("CBIR_STORE_ROOT", str(ROOT / "Backend/data/reference-generations")))
+        if hybrid.model is not None:
+            reference_store.ensure_dimension(getattr(hybrid.model, "embedding_dim", 1536))
         hybrid.cbir_finder = reference_store
     except Exception as exc:
         reference_error = str(exc)
@@ -129,6 +131,7 @@ def health_check():
         "inference": runner.status(),
         "cbir": {"available": reference_store is not None and reference_store.available,
                  "count": len(reference_store.metadata) if reference_store is not None else 0,
+                 "embeddingDim": reference_store.embedding_dim if reference_store is not None else None,
                  "error": reference_error},
     }
 
