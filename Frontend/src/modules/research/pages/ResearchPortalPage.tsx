@@ -71,10 +71,18 @@ export default function ResearchPortalPage() {
                 <Alert key={item.id} type="warning" title={item.message} />) : <p>Chưa có cảnh báo được ghi nhận trong kỳ.</p>}
         </section>
         <section className="space-y-3">
-            <h3 className="text-lg font-semibold">Kết quả tham khảo trong tài liệu dự án</h3>
-            <p className="text-sm">Các số liệu dưới đây chưa được gắn với lần kiểm định trực tiếp của mô hình đang chạy.</p>
-            {summary?.benchmarks?.map((item: { dataset: string; auroc: number; source: string }) =>
-                <p key={item.dataset}>{item.dataset} · AUROC {formatNumber(item.auroc, 4)} · {item.source}</p>)}
+            <h3 className="text-lg font-semibold">Kết quả kiểm định mô hình chính thức (4-view TTA, 384×384)</h3>
+            <p className="text-sm text-secondary dark:text-gray-400">Đánh giá trên các tập kiểm thử độc lập của mô hình Hybrid ConvNeXtV2 + SwinV2 kết hợp ngưỡng tối ưu nhúng sẵn trong checkpoint.</p>
+            <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                    <thead><tr className="text-left border-b"><th className="p-2">Tập kiểm thử & Cấu hình</th><th>Mean AUROC</th><th>Chi tiết kiểm định</th></tr></thead>
+                    <tbody>{(summary?.benchmarks || []).map((item: { dataset: string; auroc: number; source: string }) => <tr key={item.dataset} className="border-b">
+                        <td className="p-2 font-medium">{item.dataset}</td>
+                        <td className="p-2 whitespace-nowrap font-semibold">{formatNumber(item.auroc, 4)}</td>
+                        <td className="p-2">{item.source}</td>
+                    </tr>)}</tbody>
+                </table>
+            </div>
         </section>
     </div>;
 }

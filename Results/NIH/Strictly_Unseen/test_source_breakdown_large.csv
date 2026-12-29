@@ -1,0 +1,2 @@
+Split,Num_Images,Mean_AUROC_15,Mean_AUROC_14,Mean_PRAUC_15,Mean_PRAUC_14,Bootstrap_AUROC_CI_Low,Bootstrap_AUROC_CI_High,Bootstrap_PRAUC_CI_Low,Bootstrap_PRAUC_CI_High,Pointing_Game_Acc,Soft_Mask_Dice
+NIH_Official_Txt_Strictly_Unseen,2275,0.858,0.86211,0.34632,0.31262,0.84717,0.86854,0.31819,0.38493,,

@@ -19,7 +19,9 @@ for p in (str(ROOT), str(MODELS_DIR)):
 from Models.Model import HybridCNNViTModel
 from Models.checkpoint_utils import (
     build_deploy_checkpoint,
+    extract_optimal_thresholds,
     extract_state_dict,
+    load_checkpoint_safe,
     save_full_and_deploy_checkpoints,
 )
 from Models.read_data import DatasetGenerator, VINDR_SOURCE_NAME
@@ -230,6 +232,26 @@ class V3OptimizationsTests(unittest.TestCase):
         for key in ('Macro_AUROC_15', 'Macro_Sens_at_ValThr', 'Macro_Spec_at_ValThr', 'Macro_PPV_at_ValThr',
                     'Macro_NPV_at_ValThr', 'Macro_MCC', 'Mean_ECE_10bin', 'Macro_Spec_at_Sens90', 'LRAP'):
             self.assertTrue(np.isfinite(overall[key]), f"Non-finite metric {key}: {overall[key]}")
+
+    def test_load_checkpoint_safe_meta_and_extract_optimal_thresholds(self):
+        thrs = np.linspace(0.25, 0.75, 15, dtype=np.float32)
+        payload = {
+            'model_size': 'large',
+            'img_size': 384,
+            'optimal_thresholds': thrs.tolist(),
+            'state_dict': {'w': torch.zeros(2, 2)},
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = os.path.join(tmpdir, 'clean_deploy.pth')
+            torch.save(payload, p)
+            loaded, meta = load_checkpoint_safe(p, device=torch.device('cpu'), return_meta=True)
+            self.assertTrue(meta['weights_only_loaded'])
+            extracted = extract_optimal_thresholds(loaded, expected_len=15)
+            self.assertIsNotNone(extracted)
+            self.assertEqual(len(extracted), 15)
+            self.assertAlmostEqual(extracted[0], 0.25, places=5)
+        self.assertIsNone(extract_optimal_thresholds({'optimal_thresholds': [0.5, 1.5]}, expected_len=2))
+        self.assertIsNone(extract_optimal_thresholds({'optimal_thresholds': [0.5]}, expected_len=15))
 
 
 if __name__ == '__main__':

@@ -1,0 +1,56 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "vram_gb": 94.97,
+  "results": [
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 32,
+      "status": "ok",
+      "peak_alloc_gb": 37.3,
+      "peak_reserved_gb": 37.46,
+      "vram_pct": 39.4,
+      "step_ms": 449.2,
+      "img_per_sec": 71.2
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 48,
+      "status": "ok",
+      "peak_alloc_gb": 53.8,
+      "peak_reserved_gb": 54.0,
+      "vram_pct": 56.9,
+      "step_ms": 657.6,
+      "img_per_sec": 73.0
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 64,
+      "status": "ok",
+      "peak_alloc_gb": 70.13,
+      "peak_reserved_gb": 70.54,
+      "vram_pct": 74.3,
+      "step_ms": 872.2,
+      "img_per_sec": 73.4
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 80,
+      "status": "ok",
+      "peak_alloc_gb": 86.45,
+      "peak_reserved_gb": 87.2,
+      "vram_pct": 91.8,
+      "step_ms": 1082.3,
+      "img_per_sec": 73.9
+    },
+    {
+      "model_size": "large",
+      "grad_ckpt": false,
+      "batch_size": 96,
+      "status": "OOM"
+    }
+  ]
+}

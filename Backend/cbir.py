@@ -60,13 +60,14 @@ class SimilarCaseFinder:
     tương tự bằng cách sử dụng tìm kiếm vector FAISS.
     """
     
-    def __init__(self, index_path: str = None, metadata_path: str = None):
+    def __init__(self, index_path: str = None, metadata_path: str = None, embedding_dim: int = 1536):
         """
         Khởi tạo SimilarCaseFinder. Cố gắng tải index FAISS và metadata.
         
         Args:
             index_path (str, optional): Đường dẫn tới file FAISS index. Mặc định 'Backend/data/chest_xray.faiss'.
             metadata_path (str, optional): Đường dẫn tới file metadata JSON. Mặc định 'Backend/data/chest_xray_meta.json'.
+            embedding_dim (int): Số chiều vector đặc trưng mặc định khi khởi tạo index mới (1536 cho Large, 1024 cho Base).
         """
         if index_path is None:
             index_path = 'Backend/data/chest_xray.faiss'
@@ -76,6 +77,7 @@ class SimilarCaseFinder:
         self.available = False
         self.index = None
         self.metadata = None
+        self.embedding_dim = int(embedding_dim)
         
         if not FAISS_AVAILABLE:
             print("Cảnh báo: Không thể import faiss. Module sẽ bị vô hiệu hóa.")
@@ -87,18 +89,41 @@ class SimilarCaseFinder:
         if os.path.exists(index_path) and os.path.exists(metadata_path):
             try:
                 self.index = faiss.read_index(index_path)
+                self.embedding_dim = int(self.index.d)
                 with open(metadata_path, 'r', encoding='utf-8') as f:
                     self.metadata = json.load(f)
                 self.available = True
-                print(f"Da tai thanh cong co so du lieu CBIR tu {index_path}. Tong so ca: {len(self.metadata)}")
+                print(f"Da tai thanh cong co so du lieu CBIR tu {index_path}. Tong so ca: {len(self.metadata)} (dim={self.embedding_dim})")
             except Exception as e:
                 print(f"Lỗi khi tải dữ liệu CBIR: {e}")
                 self.available = False
         else:
-            print(f"Khong tim thay file index {index_path}. Bat dau voi co so du lieu CBIR trong (Dynamic Growth).")
-            self.index = faiss.IndexFlatIP(1536)
+            print(f"Khong tim thay file index {index_path}. Bat dau voi co so du lieu CBIR trong (Dynamic Growth, dim={self.embedding_dim}).")
+            self.index = faiss.IndexFlatIP(self.embedding_dim)
             self.metadata = []
             self.available = True
+
+    def ensure_dimension(self, dim: int) -> bool:
+        """
+        Đồng bộ số chiều vector của FAISS index (vd 1024 cho Base vs 1536 cho Large).
+        Nếu index đang rỗng (ntotal == 0), tạo lại IndexFlatIP với số chiều mới.
+        Nếu index đã chứa vector và khác số chiều, từ chối ghi đè và trả về False.
+        """
+        if not self.available or self.index is None or not FAISS_AVAILABLE:
+            return False
+        dim = int(dim)
+        if dim <= 0:
+            return False
+        if int(self.index.d) == dim:
+            self.embedding_dim = dim
+            return True
+        if int(self.index.ntotal) == 0:
+            self.index = faiss.IndexFlatIP(dim)
+            self.embedding_dim = dim
+            print(f"[CBIR] Đã đồng bộ số chiều FAISS rỗng sang dim={dim}.")
+            return True
+        print(f"[WARN] CBIR index hiện có {self.index.ntotal} ca với dim={self.index.d}, không khớp dim={dim}.")
+        return False
 
     def add_case(self, embedding_vector: np.ndarray, metadata: dict) -> bool:
         """
@@ -116,6 +141,10 @@ class SimilarCaseFinder:
                 query_vector = np.expand_dims(embedding_vector, axis=0)
             else:
                 query_vector = embedding_vector.copy()
+
+            vec_dim = int(query_vector.shape[1])
+            if int(self.index.d) != vec_dim and not self.ensure_dimension(vec_dim):
+                return False
                 
             query_vector = query_vector.astype(np.float32)
             faiss.normalize_L2(query_vector)
@@ -125,7 +154,9 @@ class SimilarCaseFinder:
             self.metadata.append(metadata)
             
             # Ghi đè file xuống ổ cứng để lưu trữ vĩnh viễn
-            os.makedirs(os.path.dirname(self.index_path), exist_ok=True)
+            parent_dir = os.path.dirname(os.path.abspath(self.index_path))
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
             faiss.write_index(self.index, self.index_path)
             with open(self.metadata_path, 'w', encoding='utf-8') as f:
                 json.dump(self.metadata, f, ensure_ascii=False, indent=2)
@@ -141,7 +172,7 @@ class SimilarCaseFinder:
         Tìm kiếm k ca X-quang tương tự nhất với vector nhúng đầu vào.
         
         Args:
-            embedding_vector (np.ndarray): Vector đặc trưng hình ảnh (shape [1024] hoặc [1, 1024]).
+            embedding_vector (np.ndarray): Vector đặc trưng hình ảnh (shape [D] hoặc [1, D]).
             k (int): Số lượng kết quả cần trả về.
             
         Returns:
@@ -155,6 +186,10 @@ class SimilarCaseFinder:
             query_vector = np.expand_dims(embedding_vector, axis=0)
         else:
             query_vector = embedding_vector.copy()
+
+        vec_dim = int(query_vector.shape[1])
+        if int(self.index.d) != vec_dim and not self.ensure_dimension(vec_dim):
+            return []
             
         # Đảm bảo là float32
         query_vector = query_vector.astype(np.float32)

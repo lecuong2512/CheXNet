@@ -70,6 +70,20 @@ class ReferenceStoreTests(unittest.TestCase):
         self.assertEqual(len(folders), 2)
         self.assertEqual(self.store.index.ntotal, 3)
 
+    def test_empty_store_adapts_between_1024_and_1536_dimensions(self):
+        self.assertEqual(self.store.embedding_dim, 1536)
+        self.assertTrue(self.store.ensure_dimension(1024))
+        self.assertEqual(self.store.embedding_dim, 1024)
+        vec_1024 = np.ones((1, 1024), dtype=np.float32)
+        self.assertTrue(self.store.add_case(vec_1024, {"filename": "ref_base", "diseases": ["Effusion"]}))
+        results = self.store.search(vec_1024, k=1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["filename"], "ref_base")
+        # Once populated with 1024-d vectors, switching to 1536 is safely rejected
+        self.assertFalse(self.store.ensure_dimension(1536))
+        self.assertFalse(self.store.add_case(self.vector, {"filename": "ref_wrong_dim", "diseases": ["Mass"]}))
+        self.assertEqual(self.store.search(self.vector, k=1), [])
+
 
 if __name__ == "__main__":
     unittest.main()

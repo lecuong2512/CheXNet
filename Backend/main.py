@@ -25,7 +25,12 @@ for p in [backend_dir, models_dir, project_root]:
         sys.path.insert(0, p)
 
 from Model import HybridCNNViTModel
-from checkpoint_utils import load_checkpoint_safe, extract_state_dict
+from checkpoint_utils import (
+    load_checkpoint_safe,
+    extract_state_dict,
+    extract_optimal_thresholds,
+    resolve_weight_path,
+)
 from post_processing import cam_to_bboxes, compute_attention_quality, check_co_occurrence, get_clinical_thresholds
 from lung_segmentation import (
     get_lung_mask, apply_lung_mask, compute_lesion_area_ratio,
@@ -52,6 +57,7 @@ model = None
 device = None
 transform_inference = None  # Pipeline tiền xử lý hoàn chỉnh (PIL → Tensor), thống nhất với predict_single.py
 yolo_detector = None  # YOLO11m object detector
+optimal_thresholds = None
 current_model_info = {}
 report_gen = ClinicalReportGenerator()
 cbir_finder = SimilarCaseFinder()
@@ -73,63 +79,65 @@ CLINICAL_THRESHOLDS = get_clinical_thresholds()
 def load_model():
     global model, device, transform_inference, yolo_detector, optimal_thresholds, current_model_info
     import gc
-    import os
-    import numpy as np
-    
-    # Load optimal thresholds giống predict_single.py
-    thresholds_file = os.path.join(project_root, 'Results', 'optimal_thresholds.npy')
+
     optimal_thresholds = None
-    if os.path.isfile(thresholds_file):
-        optimal_thresholds = np.load(thresholds_file)
-        print(f"[BACKEND] Loaded per-class optimal thresholds from {thresholds_file}")
-    else:
-        print("[BACKEND] No optimal thresholds found. Using default 0.5")
-    
+    threshold_source = "default"
+
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'
     print(f"\n[BACKEND] Starting Backend - Target device: {device} ({device_name})", flush=True)
-    
-    # Mọi đường dẫn tính từ thư mục CheXNet; ưu tiên MODEL_PATH hoặc hybrid_large_v2.pth
-    env_model_path = os.environ.get("MODEL_PATH", "").strip()
-    if env_model_path:
-        model_path = env_model_path if os.path.isabs(env_model_path) else os.path.join(project_root, env_model_path)
-    else:
-        model_path = os.path.join(project_root, "Trainedmodel", "hybrid_large_v2.pth")
 
-    if not os.path.exists(model_path):
-        for alt in [
-            os.path.join(project_root, "Trainedmodel", "hybrid_large_v2.pth"),
-            os.path.join(project_root, "Trainedmodel", "hybrid_model.pth"),
-            r"CheXNet\Trainedmodel\hybrid_model.pth",
-            os.path.join(os.path.dirname(project_root), "CheXNet", "Trainedmodel", "hybrid_model.pth"),
-            os.path.join(project_root, "Trainedmodel", "hybrid_model_light.pth")
-        ]:
-            if os.path.exists(alt):
-                model_path = alt
-                break
-    print(f"[BACKEND] Loading checkpoint from: {model_path}", flush=True)
-    
-    if not os.path.exists(model_path):
-        print(f"[ERROR] Cannot find model at {model_path}. Please check path!", flush=True)
+    # Ưu tiên MODEL_PATH hoặc bộ checkpoint triển khai chính thức trong Trainedmodel/ (chỉ dùng bản chính thức)
+    env_model_path = os.environ.get("MODEL_PATH", "").strip()
+    candidates = []
+    if env_model_path:
+        candidates.append(env_model_path)
+    candidates.extend([
+        os.path.join("Trainedmodel", "hybrid_large.pth"),
+        os.path.join("Trainedmodel", "hybrid_base.pth"),
+        os.path.join("Trainedmodel", "hybrid_large_deploy.pth"),
+        os.path.join("Trainedmodel", "hybrid_base_deploy.pth"),
+        os.path.join("Trainedmodel", "hybrid_large_full.pth"),
+        os.path.join("Trainedmodel", "hybrid_base_full.pth"),
+    ])
+    model_path = resolve_weight_path(project_root, candidates)
+
+    if not model_path or not os.path.exists(model_path):
+        fallback_display = candidates[0] if candidates else "Trainedmodel/hybrid_large.pth"
+        print(f"[ERROR] Cannot find model checkpoint ({fallback_display}). Please download weights from https://huggingface.co/lecuong25/CheXNet-Hybrid-CXR into Trainedmodel/!", flush=True)
         return
 
+    print(f"[BACKEND] Loading checkpoint from: {model_path}", flush=True)
+
     try:
-        # FIX: Load checkpoint VE CPU truoc, tranh cross-device issues khi
-        # load_state_dict nhan tensors tren GPU nhung model dang o CPU.
-        # Su dung checkpoint_utils.py de thong nhat logic load toan project.
-        ckpt = load_checkpoint_safe(model_path, device=torch.device('cpu'))
-        
-        model_size = ckpt.get('model_size', 'large')
-        img_size = ckpt.get('img_size', 384)
-        
-        # FIX: Su dung extract_state_dict() tu checkpoint_utils.py de xu ly
-        # module. prefix va cac truong hop state_dict key khac nhau.
+        # Load checkpoint về CPU trước để tránh nhân đôi VRAM trên GPU
+        ckpt, load_meta = load_checkpoint_safe(model_path, device=torch.device('cpu'), return_meta=True)
+
+        model_size = ckpt.get('model_size', 'large') if isinstance(ckpt, dict) else 'large'
+        img_size = int(ckpt.get('img_size', 384)) if isinstance(ckpt, dict) else 384
+
+        # Nạp ngưỡng tối ưu từng lớp nhúng sẵn trong checkpoint trước; fallback file Results/optimal_thresholds.npy nếu có
+        ckpt_thresholds = extract_optimal_thresholds(ckpt, len(CLASS_NAMES))
+        if ckpt_thresholds is not None:
+            optimal_thresholds = np.asarray(ckpt_thresholds, dtype=np.float32)
+            threshold_source = "checkpoint"
+            print(f"[BACKEND] Loaded per-class optimal thresholds embedded in checkpoint ({len(optimal_thresholds)} classes)")
+        else:
+            thresholds_file = os.path.join(project_root, 'Results', 'optimal_thresholds.npy')
+            if os.path.isfile(thresholds_file):
+                optimal_thresholds = np.asarray(np.load(thresholds_file), dtype=np.float32)
+                threshold_source = "file"
+                print(f"[BACKEND] Loaded per-class optimal thresholds from {thresholds_file}")
+            else:
+                print("[BACKEND] No optimal thresholds found in checkpoint or file. Using default 0.5")
+
         cleaned_state_dict = extract_state_dict(ckpt)
 
         print(f"[BACKEND] Initializing HybridCNNViTModel (Size: {model_size.upper()}, Img: {img_size}px)...", flush=True)
         model = HybridCNNViTModel(num_classes=15, model_size=model_size, img_size=img_size, pretrained=False)
 
         load_result = model.load_state_dict(cleaned_state_dict, strict=False)
+        strict_matched = not load_result.missing_keys and not load_result.unexpected_keys
         critical_prefixes = ('classifier.', 'attention_head.', 'fpn_lateral.', 'fpn_merge.', 'vit_norm.')
         critical_missing = [k for k in load_result.missing_keys if k.startswith(critical_prefixes)]
         if load_result.missing_keys:
@@ -141,12 +149,13 @@ def load_model():
         if critical_missing:
             print(f"[CRITICAL] classifier/attention_head/fpn MISSING from checkpoint: {critical_missing}. "
                   f"Model running with RANDOM weights for these layers!", flush=True)
-        elif not load_result.missing_keys and not load_result.unexpected_keys:
-            print(f"[BACKEND] Checkpoint matched 100% - no missing or unexpected keys.", flush=True)
+        elif strict_matched:
+            print("[BACKEND] Checkpoint matched 100% - no missing or unexpected keys.", flush=True)
 
-        # FIX: Di chuyen model len GPU SAU khi load_state_dict thanh cong.
-        # Truoc day load checkpoint len GPU (map_location=device) roi load vao
-        # model dang o CPU -> cross-device assignment co the gay loi am tham.
+        # Đồng bộ chiều FAISS CBIR theo kiến trúc đang nạp (1024 Base / 1536 Large)
+        if cbir_finder is not None and cbir_finder.available:
+            cbir_finder.ensure_dimension(getattr(model, 'embedding_dim', 1536))
+
         print(f"[BACKEND] Moving Model to {device} ({device_name})...", flush=True)
         model = model.to(device)
         model.eval()
@@ -154,53 +163,53 @@ def load_model():
             model.set_grad_checkpointing(False)
         for param in model.parameters():
             param.requires_grad_(False)
-        
-        # FIX: Pipeline tien xu ly THONG NHAT voi predict_single.py va TrainModel.py.
-        # Truoc day: ToTensor() -> Resize/Crop tren TENSOR (dung bilinear interpolation
-        # cua PyTorch) -> Normalize. Ket qua khac biet dang ke so voi predict_single.py
-        # vi predict_single.py dung Resize/Crop tren PIL Image (dung Pillow's BILINEAR,
-        # co anti-aliasing) -> ToTensor() -> Normalize.
-        # Gio: thong nhat PIL -> Resize -> CenterCrop -> ToTensor -> Normalize.
+
         transform_inference = transforms.Compose([
             transforms.Resize(int(img_size * 1.14)),
             transforms.CenterCrop(img_size),
             transforms.ToTensor(),
             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
         ])
-        
-        ckpt_epoch = ckpt.get('epoch')
-        ckpt_auroc = ckpt.get('best_auroc')
+
+        ckpt_epoch = ckpt.get('epoch') if isinstance(ckpt, dict) else None
+        ckpt_stage = ckpt.get('stage') if isinstance(ckpt, dict) else None
+        ckpt_auroc = ckpt.get('best_auroc') if isinstance(ckpt, dict) else None
+        ckpt_auroc_14 = ckpt.get('best_auroc_14') if isinstance(ckpt, dict) else None
+        ckpt_prauc = ckpt.get('best_prauc') if isinstance(ckpt, dict) else None
         current_model_info = {
             "path": model_path,
             "filename": os.path.basename(model_path),
+            "architecture": "hybrid-convnextv2-swinv2",
             "model_size": model_size,
             "img_size": img_size,
+            "swin_window": list(getattr(model, 'swin_window', (12, 12))),
+            "embedding_dim": int(getattr(model, 'embedding_dim', 1536 if model_size == 'large' else 1024)),
             "epoch": int(ckpt_epoch) if ckpt_epoch is not None else None,
+            "stage": int(ckpt_stage) if ckpt_stage is not None else None,
             "best_auroc": float(ckpt_auroc) if ckpt_auroc is not None else None,
+            "best_auroc_14": float(ckpt_auroc_14) if ckpt_auroc_14 is not None else None,
+            "best_prauc": float(ckpt_prauc) if ckpt_prauc is not None else None,
+            "weights_only": bool(load_meta.get('weights_only_loaded', False)),
+            "strict_matched": bool(strict_matched),
+            "threshold_source": threshold_source,
         }
 
-        # Giai phong checkpoint khoi RAM sau khi da load xong
+        # Giải phóng checkpoint khỏi RAM sau khi đã load xong
         del ckpt, cleaned_state_dict
         gc.collect()
-        
+
         vram_allocated = torch.cuda.memory_allocated(device) / 1e9 if torch.cuda.is_available() else 0
         print(f"[SUCCESS] CheXNet Model ({current_model_info['filename']}) loaded onto {device} ({device_name}) SUCCESSFULLY! (VRAM: {vram_allocated:.3f} GB)\n", flush=True)
-        
+
     except Exception as e:
         import traceback
         print(f"[ERROR] Error loading model into GPU: {e}", flush=True)
         traceback.print_exc()
-    
-    # ── Load YOLO Detector (tính từ thư mục CheXNet) ──
-    yolo_path = os.path.join(project_root, "Trainedmodel", "yolov11m.pt")
-    if not os.path.exists(yolo_path):
-        for alt in [
-            r"CheXNet\Trainedmodel\yolov11m.pt",
-            os.path.join(os.path.dirname(project_root), "CheXNet", "Trainedmodel", "yolov11m.pt")
-        ]:
-            if os.path.exists(alt):
-                yolo_path = alt
-                break
+
+    # ── Load YOLO Detector (hỗ trợ cả worktree và kho gốc chính) ──
+    yolo_path = resolve_weight_path(project_root, [os.path.join("Trainedmodel", "yolov11m.pt")])
+    if not yolo_path:
+        yolo_path = os.path.join(project_root, "Trainedmodel", "yolov11m.pt")
     yolo_detector = YOLODetector(model_path=yolo_path, device=device)
     if yolo_detector.available:
         print(f"[BACKEND] YOLO11m detector loaded from: {yolo_path}", flush=True)

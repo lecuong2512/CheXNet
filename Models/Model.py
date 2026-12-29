@@ -62,9 +62,13 @@ class HybridCNNViTModel(nn.Module):
             swin_name = _SWINV2_TAGS['large'].get(img_size, 'swinv2_large_window12to24_192to384.ms_in22k_ft_in1k')
             cnn_dim, swin_dim = 1536, 1536
         else: # base
-            cnn_name = _CONVNEXTV2_TAGS['base'].get(img_size, 'convnextv2_base.fcmae_ft_in1k')
+            cnn_name = _CONVNEXTV2_TAGS['base'].get(img_size, 'convnextv2_base.fcmae_ft_in22k_in1k_384')
             swin_name = _SWINV2_TAGS['base'].get(img_size, 'swinv2_base_window12to24_192to384.ms_in22k_ft_in1k')
             cnn_dim, swin_dim = 1024, 1024
+
+        self.model_size = model_size
+        self.img_size = int(img_size)
+        self.embedding_dim = int(swin_dim)
 
         # 1. Local Feature Extractor (CNN) với Stochastic Depth (drop_path_rate)
         self.cnn = timm.create_model(
@@ -94,6 +98,7 @@ class HybridCNNViTModel(nn.Module):
         if hasattr(self.vit_blocks, 'downsample') and self.vit_blocks.downsample is not None:
             self.vit_blocks.downsample = nn.Identity()
         self.vit_norm = swin_full.norm
+        self.swin_window = tuple(int(x) for x in self.vit_blocks.blocks[0].window_size)
 
         # 3. Attention Map Generator (Segmentation Head)
         # Output num_classes kênh (1 attention map RIÊNG cho mỗi bệnh) thay vì 1

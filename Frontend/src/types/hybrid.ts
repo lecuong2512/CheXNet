@@ -29,9 +29,28 @@ export interface ClassificationSummary {
     warnings: string[];
 }
 
+export interface HybridModelInfo {
+    path?: string;
+    filename?: string;
+    architecture?: string;
+    model_size?: string;
+    img_size?: number;
+    swin_window?: number[];
+    embedding_dim?: number;
+    epoch?: number | null;
+    stage?: number | null;
+    best_auroc?: number | null;
+    best_auroc_14?: number | null;
+    best_prauc?: number | null;
+    weights_only?: boolean;
+    strict_matched?: boolean;
+    threshold_source?: 'checkpoint' | 'file' | 'default';
+}
+
 export interface InferenceMeta {
     contractVersion?: number;
     device?: string;
+    modelInfo?: HybridModelInfo;
     detectorStatus?: 'detections' | 'loaded-unconfirmed' | 'unavailable';
     classification?: ClassificationSummary;
     trace?: {

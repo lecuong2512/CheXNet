@@ -26,6 +26,7 @@ for p in [project_dir, backend_dir, models_dir]:
         sys.path.insert(0, p)
 
 from predict_single import load_model, predict, CLASS_NAMES
+from checkpoint_utils import resolve_weight_path
 from yolo_detector import YOLODetector
 
 def run_hybrid_yolo_inference():
@@ -33,21 +34,21 @@ def run_hybrid_yolo_inference():
     print("  HỆ THỐNG SUY LUẬN ĐA MÔ HÌNH: CHEXNET HYBRID + YOLO11M")
     print("=" * 65)
 
-    # 1. Đường dẫn các mô hình (tính từ thư mục gốc CheXNet)
-    hybrid_path = os.path.join(project_dir, "Trainedmodel", "hybrid_model.pth")
-    yolo_path = os.path.join(project_dir, "Trainedmodel", "yolov11m.pt")
-    
-    if not os.path.exists(hybrid_path):
-        for alt in [r"CheXNet\Trainedmodel\hybrid_model.pth", os.path.join(os.path.dirname(project_dir), "CheXNet", "Trainedmodel", "hybrid_model.pth")]:
-            if os.path.exists(alt):
-                hybrid_path = alt
-                break
-
-    if not os.path.exists(yolo_path):
-        for alt in [r"CheXNet\Trainedmodel\yolov11m.pt", os.path.join(os.path.dirname(project_dir), "CheXNet", "Trainedmodel", "yolov11m.pt")]:
-            if os.path.exists(alt):
-                yolo_path = alt
-                break
+    # 1. Đường dẫn các mô hình (tự động giải quyết từ worktree hoặc kho chính)
+    hybrid_path = resolve_weight_path(
+        project_dir,
+        [
+            os.path.join("Trainedmodel", "hybrid_large.pth"),
+            os.path.join("Trainedmodel", "hybrid_base.pth"),
+            os.path.join("Trainedmodel", "hybrid_large_deploy.pth"),
+            os.path.join("Trainedmodel", "hybrid_base_deploy.pth"),
+            os.path.join("Trainedmodel", "hybrid_large_full.pth"),
+            os.path.join("Trainedmodel", "hybrid_base_full.pth"),
+        ],
+    ) or os.path.join(project_dir, "Trainedmodel", "hybrid_large.pth")
+    yolo_path = resolve_weight_path(
+        project_dir, [os.path.join("Trainedmodel", "yolov11m.pt")]
+    ) or os.path.join(project_dir, "Trainedmodel", "yolov11m.pt")
 
     # 2. Xác định danh sách ảnh thử nghiệm trong Results/EX
     ex_dir = os.path.join(project_dir, "Results", "EX")
@@ -70,7 +71,7 @@ def run_hybrid_yolo_inference():
 
     # 3. Nạp mô hình 1: CheXNet Hybrid CNN-ViT (Tối ưu VRAM: nạp CPU trước rồi sang GPU)
     print(f"\n[1/2] Đang nạp mô hình CheXNet Hybrid từ: {hybrid_path}...")
-    model, device = load_model(hybrid_path, model_size="large", img_size=384)
+    model, device = load_model(hybrid_path, model_size=None, img_size=384)
     vram_chexnet = torch.cuda.memory_allocated(device) / 1e9 if torch.cuda.is_available() else 0
 
     # 4. Nạp mô hình 2: YOLO11m Object Detector
@@ -79,9 +80,11 @@ def run_hybrid_yolo_inference():
     vram_total = torch.cuda.memory_allocated(device) / 1e9 if torch.cuda.is_available() else 0
     print(f"✅ Đã nạp xong cả 2 mô hình! Tổng VRAM sử dụng: {vram_total:.2f} GB (CheXNet: {vram_chexnet:.2f} GB, YOLO: {vram_total - vram_chexnet:.2f} GB)")
 
-    # 5. Đọc per-class optimal thresholds nếu có
+    # 5. Đọc per-class optimal thresholds từ checkpoint (fallback file Results/optimal_thresholds.npy)
     thresholds_file = os.path.join(project_dir, 'Results', 'optimal_thresholds.npy')
-    optimal_thresholds = np.load(thresholds_file) if os.path.isfile(thresholds_file) else None
+    optimal_thresholds = getattr(model, 'ckpt_optimal_thresholds', None)
+    if optimal_thresholds is None and os.path.isfile(thresholds_file):
+        optimal_thresholds = np.load(thresholds_file)
 
     # Lặp qua từng ảnh thử nghiệm
     for img_idx, image_path in enumerate(image_paths, 1):

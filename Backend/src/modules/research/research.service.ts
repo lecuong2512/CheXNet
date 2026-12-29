@@ -69,9 +69,12 @@ export class ResearchService {
             modelVersion: 'hybrid-convnextv2-swinv2',
             period: { weeks, since: since.toISOString(), until: now.toISOString() },
             benchmarks: [
-                { dataset: 'NIH · README', auroc: 0.8895, source: 'README.md mục đánh giá NIH' },
-                { dataset: 'NIH + VinDr · README', auroc: 0.8758, source: 'README.md mục đánh giá Hybrid' },
-                { dataset: 'NIH · Báo cáo tiến độ', auroc: 0.8546, source: 'Mẫu 10 ngày 31/10/2026, commit 5f6c424' },
+                { dataset: 'Hybrid NIH + VinDr (Ensemble, N=12.427)', auroc: 0.8829, source: '4-view TTA · PR-AUC 0.4243 · CI95 [0.8788, 0.8875]' },
+                { dataset: 'Hybrid NIH + VinDr (Large, N=12.427)', auroc: 0.8800, source: 'Mô hình mặc định Web (hybrid_large_deploy.pth) · Pointing 54.55%' },
+                { dataset: 'Hybrid NIH + VinDr (Base, N=12.427)', auroc: 0.8805, source: 'Mô hình triển khai nhẹ (hybrid_base_deploy.pth) · Soft Dice 0.4868' },
+                { dataset: 'VinDr-CXR Unseen (Ensemble, N=1.477)', auroc: 0.9735, source: 'Tập kiểm thử VinDr-CXR độc lập · PR-AUC 0.7466' },
+                { dataset: 'NIH Official Test (Ensemble, N=22.433)', auroc: 0.8849, source: 'NIH ChestX-ray14 test_list.txt · AUROC-14 0.8892' },
+                { dataset: 'NIH Strictly Unseen (Ensemble, N=2.275)', auroc: 0.8616, source: 'Tập NIH loại trừ hoàn toàn giao thoa bệnh nhân' },
             ],
             clinicalAlerts: (summary?.alerts || []).map((item: { _id: unknown; warnings: string[] }) => ({
                 id: String(item._id), type: 'warning', title: 'Cảnh báo từ báo cáo AI', message: item.warnings.join(' '),

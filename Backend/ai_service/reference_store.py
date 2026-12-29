@@ -110,6 +110,18 @@ class ReferenceStore:
     def metadata(self):
         return self._current.metadata
 
+    @property
+    def embedding_dim(self):
+        if self._current.index is not None:
+            return int(self._current.index.d)
+        return getattr(self._current, "embedding_dim", None)
+
+    def ensure_dimension(self, dim: int) -> bool:
+        with self._mutex:
+            if self._writer.closed:
+                return False
+            return bool(self._current.ensure_dimension(int(dim)))
+
     def search(self, vector, k=5):
         snapshot = self._current
         return snapshot.search(vector, k=k)

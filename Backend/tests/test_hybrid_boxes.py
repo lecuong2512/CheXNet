@@ -24,6 +24,10 @@ class _TinyFpnModel(nn.Module):
         super().__init__()
         self.fpn_merge = nn.Conv2d(3, 4, kernel_size=1)
         self.head = nn.Linear(4, 15)
+        nn.init.constant_(self.fpn_merge.weight, 0.5)
+        nn.init.zeros_(self.fpn_merge.bias)
+        nn.init.constant_(self.head.weight, 0.25)
+        nn.init.zeros_(self.head.bias)
 
     def forward(self, x):
         feats = torch.relu(self.fpn_merge(x))
